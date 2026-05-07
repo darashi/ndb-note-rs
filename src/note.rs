@@ -1,0 +1,924 @@
+use crate::error::Error;
+use crate::event::{Event, Id, Pubkey, Sig};
+use crate::util::{
+    bytes_ref, bytes_ref_unchecked, bytes_to_str, bytes_to_str_unchecked, hex_decode_into,
+    push_hex, push_json_string, read_u16, read_u16_unchecked, read_u32, read_u32_unchecked,
+    read_u64, read_u64_unchecked, write_u16, write_u16_at_end, write_u32, write_u32_at_end,
+    write_u64,
+};
+
+/// The supported `ndb_note` binary format version.
+pub const VERSION: u8 = 1;
+
+/// The fixed-size header length of an `ndb_note` v1 record.
+pub const NOTE_HEADER_LEN: usize = 160;
+
+const VERSION_OFFSET: usize = 0;
+const FLAGS_OFFSET: usize = 2;
+const ID_OFFSET: usize = 4;
+const PUBKEY_OFFSET: usize = 36;
+const SIG_OFFSET: usize = 68;
+const CREATED_AT_OFFSET: usize = 132;
+const KIND_OFFSET: usize = 140;
+const CONTENT_LEN_OFFSET: usize = 144;
+const CONTENT_OFFSET: usize = 148;
+const STRINGS_OFFSET: usize = 152;
+const TAGS_PADDING_OFFSET: usize = 156;
+const TAGS_COUNT_OFFSET: usize = 158;
+const TAGS_DATA_OFFSET: usize = 160;
+
+const PACKED_STR: u8 = 1;
+const PACKED_ID: u8 = 2;
+const OFFSET_MASK: u32 = 0x00ff_ffff;
+
+/// Borrowed view over validated `ndb_note` bytes.
+///
+/// An `NdbNote` does not copy the underlying bytes. Methods that read strings validate packed
+/// string offsets and UTF-8 before returning borrowed data.
+#[derive(Clone, Copy, Debug)]
+pub struct NdbNote<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> NdbNote<'a> {
+    /// Validate and borrow raw `ndb_note` bytes.
+    pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
+        if bytes.len() < NOTE_HEADER_LEN {
+            return Err(Error::ShortBuffer);
+        }
+        let note = Self { bytes };
+        if note.version() != VERSION {
+            return Err(Error::InvalidVersion(note.version()));
+        }
+        note.validate()?;
+        Ok(note)
+    }
+
+    /// Return the original borrowed bytes.
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Return an unchecked fast-path view over this validated note.
+    pub fn as_trusted(&self) -> TrustedNdbNote<'a> {
+        TrustedNdbNote { bytes: self.bytes }
+    }
+
+    /// Return the `ndb_note` format version.
+    pub fn version(&self) -> u8 {
+        self.bytes[VERSION_OFFSET]
+    }
+
+    /// Return note flags from the auxiliary header field.
+    pub fn flags(&self) -> u16 {
+        read_u16(self.bytes, FLAGS_OFFSET)
+    }
+
+    /// Return the event ID.
+    pub fn id(&self) -> &'a Id {
+        bytes_ref(self.bytes, ID_OFFSET)
+    }
+
+    /// Return the event public key.
+    pub fn pubkey(&self) -> &'a Pubkey {
+        bytes_ref(self.bytes, PUBKEY_OFFSET)
+    }
+
+    /// Return the event signature.
+    pub fn sig(&self) -> &'a Sig {
+        bytes_ref(self.bytes, SIG_OFFSET)
+    }
+
+    /// Return the event creation timestamp.
+    pub fn created_at(&self) -> u64 {
+        read_u64(self.bytes, CREATED_AT_OFFSET)
+    }
+
+    /// Return the event kind.
+    pub fn kind(&self) -> u32 {
+        read_u32(self.bytes, KIND_OFFSET)
+    }
+
+    /// Return the stored content length in bytes.
+    pub fn content_len(&self) -> u32 {
+        read_u32(self.bytes, CONTENT_LEN_OFFSET)
+    }
+
+    /// Return the event content as UTF-8.
+    pub fn content(&self) -> Result<&'a str, Error> {
+        self.packed_str(CONTENT_OFFSET)?.as_str()
+    }
+
+    /// Iterate over tags in storage order.
+    pub fn tags(&self) -> Tags<'a> {
+        Tags {
+            note: *self,
+            next_offset: TAGS_DATA_OFFSET,
+            remaining: read_u16(self.bytes, TAGS_COUNT_OFFSET),
+        }
+    }
+
+    /// Convert this note into an owned JSON-level [`Event`].
+    pub fn to_event(&self) -> Result<Event, Error> {
+        let mut tags = Vec::new();
+        for tag in self.tags() {
+            let tag = tag?;
+            let mut elems = Vec::new();
+            for elem in tag.elements() {
+                elems.push(elem?.to_json_string()?);
+            }
+            tags.push(elems);
+        }
+
+        Ok(Event {
+            id: *self.id(),
+            pubkey: *self.pubkey(),
+            sig: *self.sig(),
+            created_at: self.created_at(),
+            kind: self.kind(),
+            tags,
+            content: self.content()?.to_owned(),
+        })
+    }
+
+    /// Serialize this note to a compact Nostr event JSON object.
+    ///
+    /// The field order matches `nostrdb`'s `ndb_note_json`: `id`, `pubkey`, `created_at`, `kind`,
+    /// `tags`, `content`, `sig`.
+    pub fn to_json_string(&self) -> Result<String, Error> {
+        let mut out = String::new();
+        out.push_str("{\"id\":\"");
+        push_hex(&mut out, self.id());
+        out.push_str("\",\"pubkey\":\"");
+        push_hex(&mut out, self.pubkey());
+        out.push_str("\",\"created_at\":");
+        out.push_str(&self.created_at().to_string());
+        out.push_str(",\"kind\":");
+        out.push_str(&self.kind().to_string());
+        out.push_str(",\"tags\":[");
+
+        for (tag_index, tag) in self.tags().enumerate() {
+            let tag = tag?;
+            if tag_index != 0 {
+                out.push(',');
+            }
+            out.push('[');
+            for (elem_index, elem) in tag.elements().enumerate() {
+                let elem = elem?;
+                if elem_index != 0 {
+                    out.push(',');
+                }
+                push_json_string(&mut out, &elem.to_json_string()?);
+            }
+            out.push(']');
+        }
+
+        out.push_str("],\"content\":");
+        push_json_string(&mut out, self.content()?);
+        out.push_str(",\"sig\":\"");
+        push_hex(&mut out, self.sig());
+        out.push_str("\"}");
+        Ok(out)
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        let _ = read_u16(self.bytes, TAGS_PADDING_OFFSET);
+        self.content()?;
+        for tag in self.tags() {
+            for elem in tag?.elements() {
+                elem?;
+            }
+        }
+        Ok(())
+    }
+
+    fn strings_offset(&self) -> usize {
+        read_u32(self.bytes, STRINGS_OFFSET) as usize
+    }
+
+    fn packed_str(&self, offset: usize) -> Result<TagElement<'a>, Error> {
+        let raw = read_u32(self.bytes, offset);
+        let flag = (raw >> 24) as u8;
+        match flag {
+            0 => {
+                let offset = raw & OFFSET_MASK;
+                let bytes = self.string_table_bytes(offset)?;
+                Ok(TagElement::Text(bytes_to_str(bytes)?))
+            }
+            PACKED_STR => {
+                let bytes = &self.bytes[offset..offset + 3];
+                let len = bytes.iter().position(|b| *b == 0).unwrap_or(3);
+                Ok(TagElement::Text(bytes_to_str(&bytes[..len])?))
+            }
+            PACKED_ID => {
+                let offset = raw & OFFSET_MASK;
+                let start = self
+                    .strings_offset()
+                    .checked_add(offset as usize)
+                    .ok_or(Error::InvalidOffset(offset))?;
+                let end = start.checked_add(32).ok_or(Error::InvalidOffset(offset))?;
+                if end > self.bytes.len() {
+                    return Err(Error::InvalidOffset(offset));
+                }
+                Ok(TagElement::Id(bytes_ref(self.bytes, start)))
+            }
+            _ => Err(Error::InvalidPackedFlag(flag)),
+        }
+    }
+
+    fn string_table_bytes(&self, offset: u32) -> Result<&'a [u8], Error> {
+        let start = self
+            .strings_offset()
+            .checked_add(offset as usize)
+            .ok_or(Error::InvalidOffset(offset))?;
+        if start >= self.bytes.len() {
+            return Err(Error::InvalidOffset(offset));
+        }
+        let Some(len) = self.bytes[start..].iter().position(|b| *b == 0) else {
+            return Err(Error::InvalidOffset(offset));
+        };
+        Ok(&self.bytes[start..start + len])
+    }
+}
+
+/// Borrowed fast-path view over trusted `ndb_note` bytes.
+///
+/// `TrustedNdbNote` skips bounds, offset, packed flag, and UTF-8 validation while reading. Use it
+/// only for bytes that were already validated by [`NdbNote::from_bytes`] or produced by
+/// [`NdbNoteBuf`].
+#[derive(Clone, Copy, Debug)]
+pub struct TrustedNdbNote<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> TrustedNdbNote<'a> {
+    /// Borrow raw bytes as a trusted note without validating them.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must contain a complete, valid version 1 `ndb_note`. All packed string offsets,
+    /// tag counts, fixed-width fields, packed flags, and text bytes must be valid for the lifetime
+    /// of the returned view.
+    pub unsafe fn from_bytes_unchecked(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+
+    /// Return the original borrowed bytes.
+    pub fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Return the `ndb_note` format version.
+    pub fn version(&self) -> u8 {
+        self.bytes[VERSION_OFFSET]
+    }
+
+    /// Return note flags from the auxiliary header field.
+    pub fn flags(&self) -> u16 {
+        unsafe { read_u16_unchecked(self.bytes, FLAGS_OFFSET) }
+    }
+
+    /// Return the event ID.
+    pub fn id(&self) -> &'a Id {
+        unsafe { bytes_ref_unchecked(self.bytes, ID_OFFSET) }
+    }
+
+    /// Return the event public key.
+    pub fn pubkey(&self) -> &'a Pubkey {
+        unsafe { bytes_ref_unchecked(self.bytes, PUBKEY_OFFSET) }
+    }
+
+    /// Return the event signature.
+    pub fn sig(&self) -> &'a Sig {
+        unsafe { bytes_ref_unchecked(self.bytes, SIG_OFFSET) }
+    }
+
+    /// Return the event creation timestamp.
+    pub fn created_at(&self) -> u64 {
+        unsafe { read_u64_unchecked(self.bytes, CREATED_AT_OFFSET) }
+    }
+
+    /// Return the event kind.
+    pub fn kind(&self) -> u32 {
+        unsafe { read_u32_unchecked(self.bytes, KIND_OFFSET) }
+    }
+
+    /// Return the stored content length in bytes.
+    pub fn content_len(&self) -> u32 {
+        unsafe { read_u32_unchecked(self.bytes, CONTENT_LEN_OFFSET) }
+    }
+
+    /// Return the event content without UTF-8 validation.
+    pub fn content(&self) -> &'a str {
+        self.packed_str(CONTENT_OFFSET)
+            .as_str()
+            .expect("content is always text")
+    }
+
+    /// Iterate over tags in storage order without validation.
+    pub fn tags(&self) -> TrustedTags<'a> {
+        TrustedTags {
+            note: *self,
+            next_offset: TAGS_DATA_OFFSET,
+            remaining: unsafe { read_u16_unchecked(self.bytes, TAGS_COUNT_OFFSET) },
+        }
+    }
+
+    fn strings_offset(&self) -> usize {
+        unsafe { read_u32_unchecked(self.bytes, STRINGS_OFFSET) as usize }
+    }
+
+    fn packed_str(&self, offset: usize) -> TagElement<'a> {
+        let raw = unsafe { read_u32_unchecked(self.bytes, offset) };
+        let flag = (raw >> 24) as u8;
+        match flag {
+            0 => {
+                let offset = raw & OFFSET_MASK;
+                let bytes = self.string_table_bytes(offset);
+                TagElement::Text(unsafe { bytes_to_str_unchecked(bytes) })
+            }
+            PACKED_STR => {
+                let bytes = &self.bytes[offset..offset + 3];
+                let len = bytes.iter().position(|b| *b == 0).unwrap_or(3);
+                TagElement::Text(unsafe { bytes_to_str_unchecked(&bytes[..len]) })
+            }
+            PACKED_ID => {
+                let start = self.strings_offset() + ((raw & OFFSET_MASK) as usize);
+                TagElement::Id(unsafe { bytes_ref_unchecked(self.bytes, start) })
+            }
+            _ => unreachable!("trusted ndb_note has valid packed string flags"),
+        }
+    }
+
+    fn string_table_bytes(&self, offset: u32) -> &'a [u8] {
+        let start = self.strings_offset() + offset as usize;
+        let len = self.bytes[start..]
+            .iter()
+            .position(|b| *b == 0)
+            .expect("trusted ndb_note has nul-terminated strings");
+        &self.bytes[start..start + len]
+    }
+}
+
+/// Iterator over tags in a [`TrustedNdbNote`].
+pub struct TrustedTags<'a> {
+    note: TrustedNdbNote<'a>,
+    next_offset: usize,
+    remaining: u16,
+}
+
+impl<'a> Iterator for TrustedTags<'a> {
+    type Item = TrustedTag<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+
+        let count = unsafe { read_u16_unchecked(self.note.bytes, self.next_offset) };
+        let data_offset = self.next_offset + 2;
+        self.next_offset = data_offset + count as usize * 4;
+        self.remaining -= 1;
+
+        Some(TrustedTag {
+            note: self.note,
+            data_offset,
+            count,
+        })
+    }
+}
+
+/// Borrowed fast-path view over one trusted tag.
+#[derive(Clone, Copy)]
+pub struct TrustedTag<'a> {
+    note: TrustedNdbNote<'a>,
+    data_offset: usize,
+    count: u16,
+}
+
+impl<'a> TrustedTag<'a> {
+    /// Return the number of elements in this tag.
+    pub fn len(&self) -> u16 {
+        self.count
+    }
+
+    /// Return true when this tag has no elements.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Iterate over tag elements in storage order without validation.
+    pub fn elements(&self) -> TrustedTagElements<'a> {
+        TrustedTagElements {
+            note: self.note,
+            next_offset: self.data_offset,
+            remaining: self.count,
+        }
+    }
+}
+
+/// Iterator over elements in a [`TrustedTag`].
+pub struct TrustedTagElements<'a> {
+    note: TrustedNdbNote<'a>,
+    next_offset: usize,
+    remaining: u16,
+}
+
+impl<'a> Iterator for TrustedTagElements<'a> {
+    type Item = TagElement<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let offset = self.next_offset;
+        self.next_offset += 4;
+        self.remaining -= 1;
+        Some(self.note.packed_str(offset))
+    }
+}
+
+/// Iterator over tags in an [`NdbNote`].
+pub struct Tags<'a> {
+    note: NdbNote<'a>,
+    next_offset: usize,
+    remaining: u16,
+}
+
+impl<'a> Iterator for Tags<'a> {
+    type Item = Result<Tag<'a>, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        if self.next_offset + 2 > self.note.bytes.len() {
+            self.remaining = 0;
+            return Some(Err(Error::ShortBuffer));
+        }
+
+        let count = read_u16(self.note.bytes, self.next_offset);
+        let data_offset = self.next_offset + 2;
+        let Some(byte_len) = (count as usize).checked_mul(4) else {
+            self.remaining = 0;
+            return Some(Err(Error::ShortBuffer));
+        };
+        let Some(next_offset) = data_offset.checked_add(byte_len) else {
+            self.remaining = 0;
+            return Some(Err(Error::ShortBuffer));
+        };
+        if next_offset > self.note.bytes.len() {
+            self.remaining = 0;
+            return Some(Err(Error::ShortBuffer));
+        }
+
+        self.remaining -= 1;
+        self.next_offset = next_offset;
+        Some(Ok(Tag {
+            note: self.note,
+            data_offset,
+            count,
+        }))
+    }
+}
+
+/// Borrowed view over one tag.
+#[derive(Clone, Copy)]
+pub struct Tag<'a> {
+    note: NdbNote<'a>,
+    data_offset: usize,
+    count: u16,
+}
+
+impl<'a> Tag<'a> {
+    /// Return the number of elements in this tag.
+    pub fn len(&self) -> u16 {
+        self.count
+    }
+
+    /// Return true when this tag has no elements.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Iterate over tag elements in storage order.
+    pub fn elements(&self) -> TagElements<'a> {
+        TagElements {
+            note: self.note,
+            next_offset: self.data_offset,
+            remaining: self.count,
+        }
+    }
+}
+
+/// Iterator over elements in a [`Tag`].
+pub struct TagElements<'a> {
+    note: NdbNote<'a>,
+    next_offset: usize,
+    remaining: u16,
+}
+
+impl<'a> Iterator for TagElements<'a> {
+    type Item = Result<TagElement<'a>, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        if self.next_offset + 4 > self.note.bytes.len() {
+            self.remaining = 0;
+            return Some(Err(Error::ShortBuffer));
+        }
+        let offset = self.next_offset;
+        self.next_offset += 4;
+        self.remaining -= 1;
+        Some(self.note.packed_str(offset))
+    }
+}
+
+/// A borrowed tag element.
+///
+/// A 64-character hex tag element is packed as a binary [`Id`] when `NdbNoteBuf` builds a note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagElement<'a> {
+    /// UTF-8 text stored inline or in the strings table.
+    Text(&'a str),
+
+    /// A packed 32-byte ID.
+    Id(&'a Id),
+}
+
+impl<'a> TagElement<'a> {
+    /// Return text for [`TagElement::Text`].
+    pub fn as_str(&self) -> Result<&'a str, Error> {
+        match self {
+            Self::Text(str) => Ok(str),
+            Self::Id(_) => Err(Error::InvalidPackedFlag(PACKED_ID)),
+        }
+    }
+
+    /// Return the JSON string value for this tag element.
+    ///
+    /// Packed IDs are encoded as lowercase hex strings.
+    pub fn to_json_string(&self) -> Result<String, Error> {
+        match self {
+            Self::Text(str) => Ok((*str).to_owned()),
+            Self::Id(id) => {
+                let mut out = String::with_capacity(64);
+                push_hex(&mut out, *id);
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// Owned packed `ndb_note` bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NdbNoteBuf {
+    bytes: Vec<u8>,
+}
+
+impl NdbNoteBuf {
+    /// Parse a raw Nostr event JSON object and encode it as packed `ndb_note` bytes.
+    ///
+    /// WebSocket envelopes such as `["EVENT", ...]` are not accepted.
+    pub fn from_json(json: &str) -> Result<Self, Error> {
+        let event = Event::from_json(json)?;
+        Self::from_event(&event)
+    }
+
+    /// Encode an owned event as packed `ndb_note` bytes.
+    pub fn from_event(event: &Event) -> Result<Self, Error> {
+        let mut builder = Builder::new();
+        builder.write_header(event)?;
+        builder.write_content(&event.content)?;
+        builder.write_tags(&event.tags)?;
+        Ok(Self {
+            bytes: builder.finish(),
+        })
+    }
+
+    /// Validate and take ownership of existing packed `ndb_note` bytes.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
+        NdbNote::from_bytes(&bytes)?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow this buffer as an [`NdbNote`].
+    pub fn as_ndb_note(&self) -> NdbNote<'_> {
+        NdbNote { bytes: &self.bytes }
+    }
+
+    /// Borrow this buffer as a trusted fast-path note.
+    pub fn as_trusted_ndb_note(&self) -> TrustedNdbNote<'_> {
+        TrustedNdbNote { bytes: &self.bytes }
+    }
+
+    /// Return the owned packed bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Consume the buffer and return packed bytes.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+struct Builder {
+    bytes: Vec<u8>,
+    strings: Vec<u8>,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Self {
+            bytes: vec![0; NOTE_HEADER_LEN],
+            strings: Vec::new(),
+        }
+    }
+
+    fn write_header(&mut self, event: &Event) -> Result<(), Error> {
+        self.bytes[VERSION_OFFSET] = VERSION;
+        self.bytes[ID_OFFSET..ID_OFFSET + 32].copy_from_slice(&event.id);
+        self.bytes[PUBKEY_OFFSET..PUBKEY_OFFSET + 32].copy_from_slice(&event.pubkey);
+        self.bytes[SIG_OFFSET..SIG_OFFSET + 64].copy_from_slice(&event.sig);
+        write_u64(&mut self.bytes, CREATED_AT_OFFSET, event.created_at);
+        write_u32(&mut self.bytes, KIND_OFFSET, event.kind);
+        let content_len =
+            u32::try_from(event.content.len()).map_err(|_| Error::ValueTooLarge("content"))?;
+        let tag_count =
+            u16::try_from(event.tags.len()).map_err(|_| Error::ValueTooLarge("tags"))?;
+        write_u32(&mut self.bytes, CONTENT_LEN_OFFSET, content_len);
+        write_u16(&mut self.bytes, TAGS_COUNT_OFFSET, tag_count);
+        Ok(())
+    }
+
+    fn write_content(&mut self, content: &str) -> Result<(), Error> {
+        let packed = self.pack_text(content, false)?;
+        write_u32(&mut self.bytes, CONTENT_OFFSET, packed);
+        Ok(())
+    }
+
+    fn write_tags(&mut self, tags: &[Vec<String>]) -> Result<(), Error> {
+        for tag in tags {
+            let tag_len =
+                u16::try_from(tag.len()).map_err(|_| Error::ValueTooLarge("tag elements"))?;
+            write_u16_at_end(&mut self.bytes, tag_len);
+            for elem in tag {
+                let packed = self.pack_text(elem, true)?;
+                write_u32_at_end(&mut self.bytes, packed);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        let strings_offset =
+            u32::try_from(self.bytes.len()).expect("validated ndb_note bytes length");
+        write_u32(&mut self.bytes, STRINGS_OFFSET, strings_offset);
+        self.bytes.extend_from_slice(&self.strings);
+        let padding = (8 - (self.bytes.len() % 8)) % 8;
+        self.bytes.resize(self.bytes.len() + padding, 0);
+        self.bytes
+    }
+
+    fn pack_text(&mut self, value: &str, pack_ids: bool) -> Result<u32, Error> {
+        let bytes = value.as_bytes();
+        if bytes.len() <= 2 {
+            let mut packed = [0_u8; 4];
+            packed[..bytes.len()].copy_from_slice(bytes);
+            packed[3] = PACKED_STR;
+            return Ok(u32::from_le_bytes(packed));
+        }
+
+        if pack_ids && bytes.len() == 64 {
+            let mut id = [0_u8; 32];
+            if hex_decode_into(value, &mut id).is_ok() {
+                let offset = self.push_string_table_bytes(&id)?;
+                return Ok(offset | ((PACKED_ID as u32) << 24));
+            }
+        }
+
+        let mut table_bytes = Vec::with_capacity(bytes.len() + 1);
+        table_bytes.extend_from_slice(bytes);
+        table_bytes.push(0);
+        self.push_string_table_bytes(&table_bytes)
+    }
+
+    fn push_string_table_bytes(&mut self, bytes: &[u8]) -> Result<u32, Error> {
+        let offset = u32::try_from(self.strings.len())
+            .map_err(|_| Error::InvalidJsonShape("strings table exceeds u32"))?;
+        if offset > OFFSET_MASK {
+            return Err(Error::InvalidOffset(offset));
+        }
+        self.strings.extend_from_slice(bytes);
+        Ok(offset)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAK_EVENT_JSON: &str = r#"{"kind":1,"id":"245183c1359dd7ed3acb91d058ba09eab7e6b816cc0d853de05f63744fffb34d","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000000,"tags":[["p","79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"],["word","words","w"]],"content":"hello world","sig":"fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1"}"#;
+
+    const NDB_ORDER_EVENT_JSON: &str = r#"{"id":"245183c1359dd7ed3acb91d058ba09eab7e6b816cc0d853de05f63744fffb34d","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000000,"kind":1,"tags":[["p","79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"],["word","words","w"]],"content":"hello world","sig":"fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1"}"#;
+
+    #[test]
+    fn parses_json_note() {
+        let note_buf = NdbNoteBuf::from_json(NAK_EVENT_JSON).unwrap();
+        let note = note_buf.as_ndb_note();
+
+        assert_eq!(note.version(), VERSION);
+        assert_eq!(note.created_at(), 1_700_000_000);
+        assert_eq!(note.kind(), 1);
+        assert_eq!(note.content().unwrap(), "hello world");
+        assert_eq!(note.content_len(), "hello world".len() as u32);
+        assert_eq!(note.tags().count(), 2);
+
+        let mut tags = note.tags();
+        let first = tags.next().unwrap().unwrap();
+        assert_eq!(first.len(), 2);
+        let first_elems = first.elements().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(first_elems[0], TagElement::Text("p"));
+        assert!(matches!(first_elems[1], TagElement::Id(_)));
+
+        let second = tags.next().unwrap().unwrap();
+        let second_elems = second
+            .elements()
+            .map(|elem| elem.unwrap().to_json_string().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(second_elems, ["word", "words", "w"]);
+        assert!(tags.next().is_none());
+    }
+
+    #[test]
+    fn serializes_json_in_ndb_order() {
+        let note_buf = NdbNoteBuf::from_json(NAK_EVENT_JSON).unwrap();
+
+        assert_eq!(
+            note_buf.as_ndb_note().to_json_string().unwrap(),
+            NDB_ORDER_EVENT_JSON
+        );
+    }
+
+    #[test]
+    fn supports_empty_tags() {
+        let json = r#"{"kind":1,"id":"245183c1359dd7ed3acb91d058ba09eab7e6b816cc0d853de05f63744fffb34d","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000000,"tags":[],"content":"","sig":"fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1"}"#;
+
+        let note_buf = NdbNoteBuf::from_json(json).unwrap();
+        let note = note_buf.as_ndb_note();
+
+        assert_eq!(note.content().unwrap(), "");
+        assert_eq!(note.content_len(), 0);
+        assert_eq!(note.tags().count(), 0);
+        assert_eq!(note.as_bytes().len() % 8, 0);
+    }
+
+    #[test]
+    fn parses_escaped_strings_and_unknown_fields() {
+        let json = r#"{
+            "unknown": {"nested": [true, false, null, -1, 1.5, {"value": "ignored"}]},
+            "\u0069d": "245183c1359dd7ed3acb91d058ba09eab7e6b816cc0d853de05f63744fffb34d",
+            "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "created_at": 1700000000,
+            "kind": 1,
+            "tags": [["emoji", "\uD83D\uDE00"], ["quote", "a\\b\"c"]],
+            "content": "hello\n\u2603",
+            "sig": "fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1"
+        }"#;
+
+        let event = NdbNoteBuf::from_json(json)
+            .unwrap()
+            .as_ndb_note()
+            .to_event()
+            .unwrap();
+
+        assert_eq!(event.content, "hello\n\u{2603}");
+        assert_eq!(event.tags[0], ["emoji", "😀"]);
+        assert_eq!(event.tags[1], ["quote", "a\\b\"c"]);
+    }
+
+    #[test]
+    fn duplicate_json_fields_use_last_value() {
+        let json = r#"{"kind":7,"kind":1,"id":"245183c1359dd7ed3acb91d058ba09eab7e6b816cc0d853de05f63744fffb34d","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1,"created_at":1700000000,"tags":[],"content":"","sig":"fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1"}"#;
+
+        let note_buf = NdbNoteBuf::from_json(json).unwrap();
+        let note = note_buf.as_ndb_note();
+
+        assert_eq!(note.kind(), 1);
+        assert_eq!(note.created_at(), 1_700_000_000);
+    }
+
+    #[test]
+    fn rejects_invalid_version() {
+        let mut bytes = vec![0; NOTE_HEADER_LEN];
+        bytes[0] = 2;
+
+        assert_eq!(
+            NdbNote::from_bytes(&bytes).unwrap_err(),
+            Error::InvalidVersion(2)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_hex() {
+        let json = r#"{"kind":1,"id":"not-hex","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000000,"tags":[["p","79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"],["word","words","w"]],"content":"hello world","sig":"fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1"}"#;
+
+        assert_eq!(NdbNoteBuf::from_json(json), Err(Error::InvalidHex));
+    }
+
+    #[test]
+    fn rejects_websocket_envelope_json() {
+        let json = r#"["EVENT","subid",{"kind":1}]"#;
+
+        assert_eq!(
+            NdbNoteBuf::from_json(json),
+            Err(Error::InvalidJsonShape("event must be a JSON object"))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_json_strings() {
+        let invalid_escape = r#"{"kind":1,"id":"245183c1359dd7ed3acb91d058ba09eab7e6b816cc0d853de05f63744fffb34d","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000000,"tags":[],"content":"bad\xescape","sig":"fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1"}"#;
+        let lone_surrogate = r#"{"kind":1,"id":"245183c1359dd7ed3acb91d058ba09eab7e6b816cc0d853de05f63744fffb34d","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000000,"tags":[],"content":"bad\uD800","sig":"fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1"}"#;
+        let trailing = r#"{"kind":1,"id":"245183c1359dd7ed3acb91d058ba09eab7e6b816cc0d853de05f63744fffb34d","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000000,"tags":[],"content":"","sig":"fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1"} garbage"#;
+
+        assert!(matches!(
+            NdbNoteBuf::from_json(invalid_escape),
+            Err(Error::Json(_))
+        ));
+        assert!(matches!(
+            NdbNoteBuf::from_json(lone_surrogate),
+            Err(Error::Json(_))
+        ));
+        assert!(matches!(
+            NdbNoteBuf::from_json(trailing),
+            Err(Error::Json(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_raw_control_character_in_json_string() {
+        let json = concat!(
+            "{\"kind\":1,\"id\":\"245183c1359dd7ed3acb91d058ba09eab7e6b816cc0d853de05f63744fffb34d\",",
+            "\"pubkey\":\"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\",",
+            "\"created_at\":1700000000,\"tags\":[],\"content\":\"bad ",
+            "\u{001f}",
+            "\",\"sig\":\"fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1\"}"
+        );
+
+        assert!(matches!(NdbNoteBuf::from_json(json), Err(Error::Json(_))));
+    }
+
+    #[test]
+    fn rejects_kind_exceeding_u32() {
+        let json = r#"{"kind":4294967296,"id":"245183c1359dd7ed3acb91d058ba09eab7e6b816cc0d853de05f63744fffb34d","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000000,"tags":[],"content":"","sig":"fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1"}"#;
+
+        assert_eq!(
+            NdbNoteBuf::from_json(json),
+            Err(Error::InvalidJsonShape("kind exceeds u32"))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_in_checked_view() {
+        let mut bytes = NdbNoteBuf::from_json(NAK_EVENT_JSON).unwrap().into_bytes();
+        let content_offset = bytes
+            .windows("hello world".len())
+            .position(|window| window == b"hello world")
+            .unwrap();
+        bytes[content_offset] = 0xff;
+
+        assert_eq!(NdbNote::from_bytes(&bytes).unwrap_err(), Error::InvalidUtf8);
+    }
+
+    #[test]
+    fn owned_bytes_are_revalidated() {
+        let bytes = NdbNoteBuf::from_json(NAK_EVENT_JSON).unwrap().into_bytes();
+        let note_buf = NdbNoteBuf::from_bytes(bytes).unwrap();
+        let note = note_buf.as_ndb_note();
+        let tag = note.tags().next().unwrap().unwrap();
+        let elems = tag.elements().collect::<Result<Vec<_>, _>>().unwrap();
+
+        assert_eq!(elems[0], TagElement::Text("p"));
+        assert!(matches!(elems[1], TagElement::Id(_)));
+    }
+
+    #[test]
+    fn trusted_view_reads_validated_bytes() {
+        let note_buf = NdbNoteBuf::from_json(NAK_EVENT_JSON).unwrap();
+        let note = note_buf.as_trusted_ndb_note();
+
+        assert_eq!(note.kind(), 1);
+        assert_eq!(note.content(), "hello world");
+        assert_eq!(note.tags().count(), 2);
+
+        let mut tags = note.tags();
+        let first = tags.next().unwrap();
+        let elems = first.elements().collect::<Vec<_>>();
+        assert_eq!(elems[0], TagElement::Text("p"));
+        assert!(matches!(elems[1], TagElement::Id(_)));
+    }
+}
