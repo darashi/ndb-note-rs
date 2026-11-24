@@ -106,7 +106,17 @@ impl<'a> NdbNote<'a> {
 
     /// Return the event content as UTF-8.
     pub fn content(&self) -> Result<&'a str, Error> {
-        self.packed_str(CONTENT_OFFSET)?.as_str()
+        let raw = read_u32(self.bytes, CONTENT_OFFSET);
+        let storage = match (raw >> 24) as u8 {
+            0 => self.string_table_tail(raw)?,
+            PACKED_STR => &self.bytes[CONTENT_OFFSET..CONTENT_OFFSET + 3],
+            flag => return Err(Error::InvalidPackedFlag(flag)),
+        };
+        let len = self.content_len() as usize;
+        if storage.get(len) != Some(&0) {
+            return Err(Error::InvalidContentLength);
+        }
+        bytes_to_str(&storage[..len])
     }
 
     /// Iterate over tags in storage order.
@@ -201,9 +211,12 @@ impl<'a> NdbNote<'a> {
         let flag = (raw >> 24) as u8;
         match flag {
             0 => {
-                let offset = raw & OFFSET_MASK;
-                let bytes = self.string_table_bytes(offset)?;
-                Ok(TagElement::Text(bytes_to_str(bytes)?))
+                let bytes = self.string_table_tail(raw)?;
+                let len = bytes
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or(Error::InvalidOffset(raw))?;
+                Ok(TagElement::Text(bytes_to_str(&bytes[..len])?))
             }
             PACKED_STR => {
                 let bytes = &self.bytes[offset..offset + 3];
@@ -212,32 +225,21 @@ impl<'a> NdbNote<'a> {
             }
             PACKED_ID => {
                 let offset = raw & OFFSET_MASK;
-                let start = self
-                    .strings_offset()
-                    .checked_add(offset as usize)
+                let id = self
+                    .string_table_tail(offset)?
+                    .first_chunk()
                     .ok_or(Error::InvalidOffset(offset))?;
-                let end = start.checked_add(32).ok_or(Error::InvalidOffset(offset))?;
-                if end > self.bytes.len() {
-                    return Err(Error::InvalidOffset(offset));
-                }
-                Ok(TagElement::Id(bytes_ref(self.bytes, start)))
+                Ok(TagElement::Id(id))
             }
             _ => Err(Error::InvalidPackedFlag(flag)),
         }
     }
 
-    fn string_table_bytes(&self, offset: u32) -> Result<&'a [u8], Error> {
-        let start = self
-            .strings_offset()
-            .checked_add(offset as usize)
-            .ok_or(Error::InvalidOffset(offset))?;
-        if start >= self.bytes.len() {
-            return Err(Error::InvalidOffset(offset));
-        }
-        let Some(len) = self.bytes[start..].iter().position(|b| *b == 0) else {
-            return Err(Error::InvalidOffset(offset));
-        };
-        Ok(&self.bytes[start..start + len])
+    fn string_table_tail(&self, offset: u32) -> Result<&'a [u8], Error> {
+        self.bytes
+            .get(self.strings_offset()..)
+            .and_then(|table| table.get(offset as usize..))
+            .ok_or(Error::InvalidOffset(offset))
     }
 }
 
@@ -258,7 +260,8 @@ impl<'a> TrustedNdbNote<'a> {
     ///
     /// `bytes` must contain a complete, valid version 1 `ndb_note`. All packed string offsets,
     /// tag counts, fixed-width fields, packed flags, and text bytes must be valid for the lifetime
-    /// of the returned view.
+    /// of the returned view. The content storage must contain `content_len` bytes of valid UTF-8
+    /// followed by a NUL terminator.
     pub unsafe fn from_bytes_unchecked(bytes: &'a [u8]) -> Self {
         Self { bytes }
     }
@@ -310,9 +313,15 @@ impl<'a> TrustedNdbNote<'a> {
 
     /// Return the event content without UTF-8 validation.
     pub fn content(&self) -> &'a str {
-        self.packed_str(CONTENT_OFFSET)
-            .as_str()
-            .expect("content is always text")
+        let raw = unsafe { read_u32_unchecked(self.bytes, CONTENT_OFFSET) };
+        let start = if raw >> 24 == 0 {
+            self.strings_offset() + raw as usize
+        } else {
+            CONTENT_OFFSET
+        };
+        let bytes = &self.bytes[start..start + self.content_len() as usize];
+        // Both validation and the builder guarantee UTF-8 across the full stored length.
+        unsafe { bytes_to_str_unchecked(bytes) }
     }
 
     /// Iterate over tags in storage order without validation.
@@ -666,6 +675,9 @@ impl Builder {
                 u16::try_from(tag.len()).map_err(|_| Error::ValueTooLarge("tag elements"))?;
             write_u16_at_end(&mut self.bytes, tag_len);
             for elem in tag {
+                if elem.as_bytes().contains(&0) {
+                    return Err(Error::NulInTagElement);
+                }
                 let packed = self.pack_text(elem, true)?;
                 write_u32_at_end(&mut self.bytes, packed);
             }
@@ -789,6 +801,66 @@ mod tests {
             note_buf.as_ndb_note().to_json_string().unwrap(),
             NDB_ORDER_EVENT_JSON
         );
+    }
+
+    #[test]
+    fn preserves_nul_in_inline_and_table_content() {
+        for (content, escaped) in [
+            ("\0x", r"\u0000x"),
+            ("a\0b", r"a\u0000b"),
+            ("é\0", r"é\u0000"),
+        ] {
+            let json = NDB_ORDER_EVENT_JSON.replace("hello world", escaped);
+            let mut event = Event::from_json(NAK_EVENT_JSON).unwrap();
+            event.content = content.to_owned();
+            for buf in [
+                NdbNoteBuf::from_event(&event).unwrap(),
+                NdbNoteBuf::from_json(&json).unwrap(),
+            ] {
+                let note = NdbNote::from_bytes(buf.as_bytes()).unwrap();
+                assert_eq!(note.content_len() as usize, content.len());
+                assert_eq!(note.content().unwrap(), content);
+                assert_eq!(note.as_trusted().content(), content);
+                assert_eq!(note.to_event().unwrap(), event);
+                assert_eq!(note.to_json_string().unwrap(), json);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_nul_in_tag_elements() {
+        for (value, escaped) in [("\0x", r"\u0000x"), ("a\0b", r"a\u0000b")] {
+            let mut event = Event::from_json(NAK_EVENT_JSON).unwrap();
+            event.tags[1][1] = value.to_owned();
+            assert_eq!(NdbNoteBuf::from_event(&event), Err(Error::NulInTagElement));
+            let json = NAK_EVENT_JSON.replace("words", escaped);
+            assert_eq!(NdbNoteBuf::from_json(&json), Err(Error::NulInTagElement));
+        }
+    }
+
+    #[test]
+    fn validates_content_length_and_terminator_in_both_storage_forms() {
+        for content in ["ab", "abc"] {
+            let json = NAK_EVENT_JSON.replace("hello world", content);
+            let buf = NdbNoteBuf::from_json(&json).unwrap();
+            for invalid_len in [1, u32::MAX] {
+                let mut bytes = buf.as_bytes().to_vec();
+                write_u32(&mut bytes, CONTENT_LEN_OFFSET, invalid_len);
+                assert_eq!(
+                    NdbNote::from_bytes(&bytes).unwrap_err(),
+                    Error::InvalidContentLength
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validates_utf8_after_embedded_nul_in_table_content() {
+        let json = NAK_EVENT_JSON.replace("hello world", r"a\u0000b");
+        let mut bytes = NdbNoteBuf::from_json(&json).unwrap().into_bytes();
+        let start = read_u32(&bytes, STRINGS_OFFSET) as usize;
+        bytes[start + 2] = 0xff;
+        assert_eq!(NdbNote::from_bytes(&bytes).unwrap_err(), Error::InvalidUtf8);
     }
 
     #[test]

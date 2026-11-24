@@ -104,5 +104,10 @@ cargo clippy --all-targets -- -D warnings
 to be readable by the C `ndb_note` accessors, but they are not required to be byte-for-byte identical
 to bytes produced by the C JSON parser.
 
+Event content preserves embedded NUL bytes when read or serialized to JSON by this crate.
+The C function `ndb_note_json` stops at the first NUL in the content. Tag elements use
+NUL termination, so `NdbNoteBuf::from_event` and `NdbNoteBuf::from_json` reject tag elements
+containing NUL.
+
 Only raw Nostr event JSON objects are accepted. WebSocket envelopes such as `["EVENT", ...]` are
 outside the current scope.

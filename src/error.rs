@@ -8,6 +8,8 @@ pub enum Error {
     ShortBuffer,
     InvalidOffset(u32),
     InvalidPackedFlag(u8),
+    InvalidContentLength,
+    NulInTagElement,
     InvalidUtf8,
     InvalidHex,
     MissingField(&'static str),
@@ -23,6 +25,10 @@ impl fmt::Display for Error {
             Self::ShortBuffer => write!(f, "buffer is too short for ndb_note"),
             Self::InvalidOffset(offset) => write!(f, "invalid packed string offset {offset}"),
             Self::InvalidPackedFlag(flag) => write!(f, "invalid packed string flag {flag}"),
+            Self::InvalidContentLength => {
+                write!(f, "invalid length or terminator for note content")
+            }
+            Self::NulInTagElement => write!(f, "tag elements cannot contain NUL bytes"),
             Self::InvalidUtf8 => write!(f, "invalid UTF-8 string"),
             Self::InvalidHex => write!(f, "invalid hex string"),
             Self::MissingField(field) => write!(f, "missing JSON field {field}"),
