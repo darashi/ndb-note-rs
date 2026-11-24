@@ -23,7 +23,6 @@ const KIND_OFFSET: usize = 140;
 const CONTENT_LEN_OFFSET: usize = 144;
 const CONTENT_OFFSET: usize = 148;
 const STRINGS_OFFSET: usize = 152;
-const TAGS_PADDING_OFFSET: usize = 156;
 const TAGS_COUNT_OFFSET: usize = 158;
 const TAGS_DATA_OFFSET: usize = 160;
 
@@ -192,7 +191,10 @@ impl<'a> NdbNote<'a> {
     }
 
     fn validate(&self) -> Result<(), Error> {
-        let _ = read_u16(self.bytes, TAGS_PADDING_OFFSET);
+        let strings_offset = self.strings_offset();
+        if !(NOTE_HEADER_LEN..=self.bytes.len()).contains(&strings_offset) {
+            return Err(Error::InvalidOffset(strings_offset as u32));
+        }
         self.content()?;
         for tag in self.tags() {
             for elem in tag?.elements() {
@@ -461,7 +463,8 @@ impl<'a> Iterator for Tags<'a> {
         if self.remaining == 0 {
             return None;
         }
-        if self.next_offset + 2 > self.note.bytes.len() {
+        let tags_end = self.note.strings_offset();
+        if self.next_offset + 2 > tags_end {
             self.remaining = 0;
             return Some(Err(Error::ShortBuffer));
         }
@@ -476,7 +479,7 @@ impl<'a> Iterator for Tags<'a> {
             self.remaining = 0;
             return Some(Err(Error::ShortBuffer));
         };
-        if next_offset > self.note.bytes.len() {
+        if next_offset > tags_end {
             self.remaining = 0;
             return Some(Err(Error::ShortBuffer));
         }
@@ -534,10 +537,7 @@ impl<'a> Iterator for TagElements<'a> {
         if self.remaining == 0 {
             return None;
         }
-        if self.next_offset + 4 > self.note.bytes.len() {
-            self.remaining = 0;
-            return Some(Err(Error::ShortBuffer));
-        }
+        // Tags::next checked that all elements fit before the strings table.
         let offset = self.next_offset;
         self.next_offset += 4;
         self.remaining -= 1;
@@ -868,11 +868,12 @@ mod tests {
         let json = r#"{"kind":1,"id":"245183c1359dd7ed3acb91d058ba09eab7e6b816cc0d853de05f63744fffb34d","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000000,"tags":[],"content":"","sig":"fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1"}"#;
 
         let note_buf = NdbNoteBuf::from_json(json).unwrap();
-        let note = note_buf.as_ndb_note();
+        let note = NdbNote::from_bytes(note_buf.as_bytes()).unwrap();
 
         assert_eq!(note.content().unwrap(), "");
         assert_eq!(note.content_len(), 0);
         assert_eq!(note.tags().count(), 0);
+        assert_eq!(note.strings_offset(), note.as_bytes().len());
         assert_eq!(note.as_bytes().len() % 8, 0);
     }
 
@@ -909,6 +910,38 @@ mod tests {
 
         assert_eq!(note.kind(), 1);
         assert_eq!(note.created_at(), 1_700_000_000);
+    }
+
+    #[test]
+    fn validates_strings_offset_even_if_all_values_are_inline() {
+        let mut event = Event::from_json(NAK_EVENT_JSON).unwrap();
+        event.content.clear();
+        event.tags = vec![vec!["t".into()]];
+        let mut bytes = NdbNoteBuf::from_event(&event).unwrap().into_bytes();
+        for offset in [NOTE_HEADER_LEN as u32 - 1, bytes.len() as u32 + 1] {
+            write_u32(&mut bytes, STRINGS_OFFSET, offset);
+            assert_eq!(
+                NdbNote::from_bytes(&bytes).unwrap_err(),
+                Error::InvalidOffset(offset)
+            );
+        }
+    }
+
+    #[test]
+    fn tag_count_and_elements_must_fit_before_strings_table() {
+        let mut event = Event::from_json(NAK_EVENT_JSON).unwrap();
+        event.content = "ok".into();
+        event.tags = vec![vec!["t".into()]];
+        let mut bytes = NdbNoteBuf::from_event(&event).unwrap().into_bytes();
+        let tags_end = read_u32(&bytes, STRINGS_OFFSET);
+        assert_eq!(
+            NdbNote::from_bytes(&bytes).unwrap().to_event().unwrap(),
+            event
+        );
+        for offset in [TAGS_DATA_OFFSET as u32 + 1, tags_end - 1] {
+            write_u32(&mut bytes, STRINGS_OFFSET, offset);
+            assert_eq!(NdbNote::from_bytes(&bytes).unwrap_err(), Error::ShortBuffer);
+        }
     }
 
     #[test]

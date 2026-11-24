@@ -23,7 +23,7 @@ impl fmt::Display for Error {
         match self {
             Self::InvalidVersion(version) => write!(f, "invalid ndb_note version {version}"),
             Self::ShortBuffer => write!(f, "buffer is too short for ndb_note"),
-            Self::InvalidOffset(offset) => write!(f, "invalid packed string offset {offset}"),
+            Self::InvalidOffset(offset) => write!(f, "invalid string table offset {offset}"),
             Self::InvalidPackedFlag(flag) => write!(f, "invalid packed string flag {flag}"),
             Self::InvalidContentLength => {
                 write!(f, "invalid length or terminator for note content")
