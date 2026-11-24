@@ -538,7 +538,7 @@ impl<'a> Iterator for TagElements<'a> {
 
 /// A borrowed tag element.
 ///
-/// A 64-character hex tag element is packed as a binary [`Id`] when `NdbNoteBuf` builds a note.
+/// A 64-character lowercase hex tag element is packed as a binary [`Id`] when `NdbNoteBuf` builds a note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagElement<'a> {
     /// UTF-8 text stored inline or in the strings table.
@@ -692,7 +692,7 @@ impl Builder {
             return Ok(u32::from_le_bytes(packed));
         }
 
-        if pack_ids && bytes.len() == 64 {
+        if pack_ids && bytes.len() == 64 && !bytes.iter().any(u8::is_ascii_uppercase) {
             let mut id = [0_u8; 32];
             if hex_decode_into(value, &mut id).is_ok() {
                 let offset = self.push_string_table_bytes(&id)?;
@@ -751,6 +751,34 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(second_elems, ["word", "words", "w"]);
         assert!(tags.next().is_none());
+    }
+
+    #[test]
+    fn packs_only_lowercase_hex_tags_and_preserves_case() {
+        let lower = "ab".repeat(32);
+        let upper = "AB".repeat(32);
+        let mixed = "Ab".repeat(32);
+        let json = NAK_EVENT_JSON.replace(
+            r#""word","words","w""#,
+            &format!(r#""{lower}","{upper}","{mixed}""#),
+        );
+        let event = Event::from_json(&json).unwrap();
+        for buf in [
+            NdbNoteBuf::from_event(&event).unwrap(),
+            NdbNoteBuf::from_json(&json).unwrap(),
+        ] {
+            let note = NdbNote::from_bytes(buf.as_bytes()).unwrap();
+            let tag = note.tags().nth(1).unwrap().unwrap();
+            let elements = tag.elements().collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(elements[0], TagElement::Id(&[0xab; 32]));
+            assert_eq!(elements[1], TagElement::Text(&upper));
+            assert_eq!(elements[2], TagElement::Text(&mixed));
+            assert_eq!(note.to_event().unwrap(), event);
+            assert_eq!(
+                Event::from_json(&note.to_json_string().unwrap()).unwrap(),
+                event
+            );
+        }
     }
 
     #[test]
