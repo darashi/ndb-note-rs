@@ -3,6 +3,8 @@ use crate::event::{Event, Id, Pubkey, Sig};
 use crate::util::hex_decode_into;
 use std::borrow::Cow;
 
+const MAX_SKIPPED_DEPTH: usize = 128;
+
 pub(super) fn parse(json: &str) -> Result<Event, Error> {
     EventParser::new(json).parse()
 }
@@ -64,7 +66,7 @@ impl<'a> EventParser<'a> {
                     "kind" => fields.kind = self.parse_kind_value()?,
                     "tags" => fields.tags = Some(self.parse_tags()?),
                     "content" => fields.content = self.parse_string_value()?,
-                    _ => self.skip_value()?,
+                    _ => self.skip_value(0)?,
                 }
 
                 self.skip_ws();
@@ -153,7 +155,7 @@ impl<'a> EventParser<'a> {
 
     fn parse_hex<const N: usize>(&mut self) -> Result<Option<[u8; N]>, Error> {
         if self.peek_byte() != Some(b'"') {
-            self.skip_value()?;
+            self.skip_value(0)?;
             return Ok(None);
         }
         let value = self.parse_string()?;
@@ -164,7 +166,7 @@ impl<'a> EventParser<'a> {
 
     fn parse_string_value(&mut self) -> Result<Option<String>, Error> {
         if self.peek_byte() != Some(b'"') {
-            self.skip_value()?;
+            self.skip_value(0)?;
             return Ok(None);
         }
         Ok(Some(self.parse_string()?.into_owned()))
@@ -183,7 +185,7 @@ impl<'a> EventParser<'a> {
         match self.peek_byte() {
             Some(b'-' | b'0'..=b'9') => self.parse_u64_number_value(),
             Some(_) => {
-                self.skip_value()?;
+                self.skip_value(0)?;
                 Ok(None)
             }
             None => Err(json_error("expected JSON value")),
@@ -297,15 +299,15 @@ impl<'a> EventParser<'a> {
         Ok(value)
     }
 
-    fn skip_value(&mut self) -> Result<(), Error> {
+    fn skip_value(&mut self, depth: usize) -> Result<(), Error> {
         self.skip_ws();
         match self.peek_byte() {
-            Some(b'{') => self.skip_object(),
-            Some(b'[') => self.skip_array(),
-            Some(b'"') => {
-                self.skip_string()?;
-                Ok(())
+            Some(b'{' | b'[') if depth == MAX_SKIPPED_DEPTH => {
+                Err(json_error("JSON nesting limit exceeded"))
             }
+            Some(b'{') => self.skip_object(depth + 1),
+            Some(b'[') => self.skip_array(depth + 1),
+            Some(b'"') => self.skip_string(),
             Some(b't') => self.expect_literal(b"true"),
             Some(b'f') => self.expect_literal(b"false"),
             Some(b'n') => self.expect_literal(b"null"),
@@ -314,7 +316,7 @@ impl<'a> EventParser<'a> {
         }
     }
 
-    fn skip_object(&mut self) -> Result<(), Error> {
+    fn skip_object(&mut self, depth: usize) -> Result<(), Error> {
         self.expect_byte(b'{')?;
         self.skip_ws();
         if self.consume_byte(b'}') {
@@ -326,7 +328,7 @@ impl<'a> EventParser<'a> {
             self.skip_string()?;
             self.skip_ws();
             self.expect_byte(b':')?;
-            self.skip_value()?;
+            self.skip_value(depth)?;
             self.skip_ws();
             if self.consume_byte(b',') {
                 continue;
@@ -336,7 +338,7 @@ impl<'a> EventParser<'a> {
         }
     }
 
-    fn skip_array(&mut self) -> Result<(), Error> {
+    fn skip_array(&mut self, depth: usize) -> Result<(), Error> {
         self.expect_byte(b'[')?;
         self.skip_ws();
         if self.consume_byte(b']') {
@@ -344,7 +346,7 @@ impl<'a> EventParser<'a> {
         }
 
         loop {
-            self.skip_value()?;
+            self.skip_value(depth)?;
             self.skip_ws();
             if self.consume_byte(b',') {
                 continue;

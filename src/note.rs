@@ -591,6 +591,7 @@ impl NdbNoteBuf {
     /// Parse a raw Nostr event JSON object and encode it as packed `ndb_note` bytes.
     ///
     /// WebSocket envelopes such as `["EVENT", ...]` are not accepted.
+    /// Skipped field values may contain up to 128 nested arrays and objects.
     pub fn from_json(json: &str) -> Result<Self, Error> {
         let event = Event::from_json(json)?;
         Self::from_event(&event)
@@ -899,6 +900,24 @@ mod tests {
         assert_eq!(event.content, "hello\n\u{2603}");
         assert_eq!(event.tags[0], ["emoji", "😀"]);
         assert_eq!(event.tags[1], ["quote", "a\\b\"c"]);
+    }
+
+    #[test]
+    fn limits_nesting_in_skipped_json_values() {
+        let nested = format!("{}null{}", r#"[{"item":"#.repeat(64), "}]".repeat(64));
+        let with_extra = |value: &str| {
+            NAK_EVENT_JSON.replace(r#""kind":1"#, &format!(r#""extra":{value},"kind":1"#))
+        };
+        assert_eq!(
+            NdbNoteBuf::from_json(&with_extra(&nested)).unwrap(),
+            NdbNoteBuf::from_json(NAK_EVENT_JSON).unwrap(),
+        );
+        for too_deep in [nested.replace("null", "[]"), nested.replace("null", "{}")] {
+            assert_eq!(
+                NdbNoteBuf::from_json(&with_extra(&too_deep)),
+                Err(Error::Json("JSON nesting limit exceeded".into())),
+            );
+        }
     }
 
     #[test]
