@@ -1,23 +1,23 @@
 use crate::error::Error;
-use crate::event::{Event, Id, Pubkey, Sig};
+use crate::event::{Id, ParsedEvent, Pubkey, Sig};
 use crate::util::hex_decode_into;
 use std::borrow::Cow;
 
 const MAX_SKIPPED_DEPTH: usize = 128;
 
-pub(super) fn parse(json: &str) -> Result<Event, Error> {
+pub(super) fn parse(json: &str) -> Result<ParsedEvent<'_>, Error> {
     EventParser::new(json).parse()
 }
 
 #[derive(Default)]
-struct EventFields {
+struct EventFields<'a> {
     id: Option<Id>,
     pubkey: Option<Pubkey>,
     sig: Option<Sig>,
     created_at: Option<u64>,
     kind: Option<u32>,
-    tags: Option<Vec<Vec<String>>>,
-    content: Option<String>,
+    tags: Option<Vec<Vec<Cow<'a, str>>>>,
+    content: Option<Cow<'a, str>>,
 }
 
 struct EventParser<'a> {
@@ -42,7 +42,7 @@ impl<'a> EventParser<'a> {
         }
     }
 
-    fn parse(mut self) -> Result<Event, Error> {
+    fn parse(mut self) -> Result<ParsedEvent<'a>, Error> {
         self.skip_ws();
         if !self.consume_byte(b'{') {
             return Err(Error::InvalidJsonShape("event must be a JSON object"));
@@ -86,7 +86,7 @@ impl<'a> EventParser<'a> {
         self.finish(fields)
     }
 
-    fn finish(&self, fields: EventFields) -> Result<Event, Error> {
+    fn finish(&self, fields: EventFields<'a>) -> Result<ParsedEvent<'a>, Error> {
         let id = fields.id.ok_or(Error::MissingField("id"))?;
         let pubkey = fields.pubkey.ok_or(Error::MissingField("pubkey"))?;
         let sig = fields.sig.ok_or(Error::MissingField("sig"))?;
@@ -95,7 +95,7 @@ impl<'a> EventParser<'a> {
         let tags = fields.tags.ok_or(Error::MissingField("tags"))?;
         let content = fields.content.ok_or(Error::MissingField("content"))?;
 
-        Ok(Event {
+        Ok(ParsedEvent {
             id,
             pubkey,
             sig,
@@ -106,7 +106,7 @@ impl<'a> EventParser<'a> {
         })
     }
 
-    fn parse_tags(&mut self) -> Result<Vec<Vec<String>>, Error> {
+    fn parse_tags(&mut self) -> Result<Vec<Vec<Cow<'a, str>>>, Error> {
         if !self.consume_byte(b'[') {
             return Err(Error::InvalidJsonShape("tags must be an array"));
         }
@@ -131,7 +131,7 @@ impl<'a> EventParser<'a> {
                     if self.peek_byte() != Some(b'"') {
                         return Err(Error::InvalidJsonShape("tag elements must be strings"));
                     }
-                    elems.push(self.parse_string()?.into_owned());
+                    elems.push(self.parse_string()?);
                     self.skip_ws();
                     if self.consume_byte(b',') {
                         continue;
@@ -164,12 +164,12 @@ impl<'a> EventParser<'a> {
         Ok(Some(out))
     }
 
-    fn parse_string_value(&mut self) -> Result<Option<String>, Error> {
+    fn parse_string_value(&mut self) -> Result<Option<Cow<'a, str>>, Error> {
         if self.peek_byte() != Some(b'"') {
             self.skip_value(0)?;
             return Ok(None);
         }
-        Ok(Some(self.parse_string()?.into_owned()))
+        Ok(Some(self.parse_string()?))
     }
 
     fn parse_kind_value(&mut self) -> Result<Option<u32>, Error> {

@@ -53,6 +53,13 @@ fn build(c: &mut Criterion) {
         group.bench_function(format!("from_event/{}", p.name), |b| {
             b.iter(|| NdbNoteBuf::from_event(black_box(&p.event)).unwrap())
         });
+        // A caller that holds event data in its own type: copy it into an `Event`, or borrow it.
+        group.bench_function(format!("clone_from_event/{}", p.name), |b| {
+            b.iter(|| NdbNoteBuf::from_event(&black_box(&p.event).clone()).unwrap())
+        });
+        group.bench_function(format!("from_event_ref/{}", p.name), |b| {
+            b.iter(|| NdbNoteBuf::from_event_ref(&black_box(&p.event).as_event_ref()).unwrap())
+        });
     }
     group.finish();
 }

@@ -40,7 +40,7 @@ mod note;
 mod util;
 
 pub use error::Error;
-pub use event::{Event, Id, Pubkey, Sig};
+pub use event::{Event, EventRef, Id, Pubkey, Sig};
 pub use note::{
     NOTE_HEADER_LEN, NdbNote, NdbNoteBuf, Tag, TagElement, TagElements, Tags, TrustedNdbNote,
     TrustedTag, TrustedTagElements, TrustedTags, VERSION,

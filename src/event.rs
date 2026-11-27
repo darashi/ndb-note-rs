@@ -1,4 +1,5 @@
 use crate::error::Error;
+use std::borrow::Cow;
 
 mod json;
 
@@ -27,7 +28,78 @@ pub struct Event {
 }
 
 impl Event {
+    /// Borrow this event as an [`EventRef`].
+    pub fn as_event_ref(&self) -> EventRef<'_, Vec<String>> {
+        EventRef {
+            id: &self.id,
+            pubkey: &self.pubkey,
+            sig: &self.sig,
+            created_at: self.created_at,
+            kind: self.kind,
+            tags: &self.tags,
+            content: &self.content,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_json(json: &str) -> Result<Self, Error> {
+        let event = json::parse(json)?;
+        Ok(Self {
+            id: event.id,
+            pubkey: event.pubkey,
+            sig: event.sig,
+            created_at: event.created_at,
+            kind: event.kind,
+            tags: event
+                .tags
+                .into_iter()
+                .map(|tag| tag.into_iter().map(Cow::into_owned).collect())
+                .collect(),
+            content: event.content.into_owned(),
+        })
+    }
+}
+
+/// Borrowed raw Nostr event data.
+///
+/// Use [`crate::NdbNoteBuf::from_event_ref`] to encode fields that live elsewhere without copying
+/// them into an [`Event`]. `T` is one tag, such as `Vec<String>`, `&[&str]`, or `[&str; 2]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventRef<'a, T> {
+    pub id: &'a Id,
+    pub pubkey: &'a Pubkey,
+    pub sig: &'a Sig,
+    pub created_at: u64,
+    pub kind: u32,
+    pub tags: &'a [T],
+    pub content: &'a str,
+}
+
+/// An event parsed from JSON that borrows every string without escapes from the input.
+pub(crate) struct ParsedEvent<'a> {
+    pub(crate) id: Id,
+    pub(crate) pubkey: Pubkey,
+    pub(crate) sig: Sig,
+    pub(crate) created_at: u64,
+    pub(crate) kind: u32,
+    pub(crate) tags: Vec<Vec<Cow<'a, str>>>,
+    pub(crate) content: Cow<'a, str>,
+}
+
+impl<'a> ParsedEvent<'a> {
+    pub(crate) fn from_json(json: &'a str) -> Result<Self, Error> {
         json::parse(json)
+    }
+
+    pub(crate) fn as_event_ref(&self) -> EventRef<'_, Vec<Cow<'a, str>>> {
+        EventRef {
+            id: &self.id,
+            pubkey: &self.pubkey,
+            sig: &self.sig,
+            created_at: self.created_at,
+            kind: self.kind,
+            tags: &self.tags,
+            content: &self.content,
+        }
     }
 }

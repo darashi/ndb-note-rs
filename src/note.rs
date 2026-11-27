@@ -1,5 +1,5 @@
 use crate::error::Error;
-use crate::event::{Event, Id, Pubkey, Sig};
+use crate::event::{Event, EventRef, Id, ParsedEvent, Pubkey, Sig};
 use crate::util::{
     bytes_ref, bytes_ref_unchecked, bytes_to_str, bytes_to_str_unchecked, decode_lower_hex_id,
     push_hex, push_json_string, read_u16, read_u16_unchecked, read_u32, read_u32_unchecked,
@@ -685,12 +685,37 @@ impl NdbNoteBuf {
     /// WebSocket envelopes such as `["EVENT", ...]` are not accepted.
     /// Skipped field values may contain up to 128 nested arrays and objects.
     pub fn from_json(json: &str) -> Result<Self, Error> {
-        let event = Event::from_json(json)?;
-        Self::from_event(&event)
+        let event = ParsedEvent::from_json(json)?;
+        Self::from_event_ref(&event.as_event_ref())
     }
 
     /// Encode an owned event as packed `ndb_note` bytes.
     pub fn from_event(event: &Event) -> Result<Self, Error> {
+        Self::from_event_ref(&event.as_event_ref())
+    }
+
+    /// Encode borrowed event fields as packed `ndb_note` bytes.
+    ///
+    /// ```
+    /// use ndb_note_rs::{EventRef, NdbNoteBuf, TagElement};
+    ///
+    /// let tags = [["t", "nostr"], ["p", "ab"]];
+    /// let note_buf = NdbNoteBuf::from_event_ref(&EventRef {
+    ///     id: &[0; 32],
+    ///     pubkey: &[1; 32],
+    ///     sig: &[2; 64],
+    ///     created_at: 1_700_000_000,
+    ///     kind: 1,
+    ///     tags: &tags,
+    ///     content: "hello",
+    /// })?;
+    /// let tag = note_buf.as_ndb_note().tags().next().unwrap()?;
+    /// assert_eq!(tag.get(1), Some(Ok(TagElement::Text("nostr"))));
+    /// # Ok::<(), ndb_note_rs::Error>(())
+    /// ```
+    pub fn from_event_ref<T: AsRef<[S]>, S: AsRef<str>>(
+        event: &EventRef<'_, T>,
+    ) -> Result<Self, Error> {
         Ok(Self {
             bytes: Builder::build(event)?.into_boxed_slice(),
         })
@@ -744,17 +769,19 @@ struct Builder {
 }
 
 impl Builder {
-    fn build(event: &Event) -> Result<Vec<u8>, Error> {
+    fn build<T: AsRef<[S]>, S: AsRef<str>>(event: &EventRef<'_, T>) -> Result<Vec<u8>, Error> {
         let content_len =
             u32::try_from(event.content.len()).map_err(|_| Error::ValueTooLarge("content"))?;
         let tag_count =
             u16::try_from(event.tags.len()).map_err(|_| Error::ValueTooLarge("tags"))?;
 
         let mut tags_end = TAGS_DATA_OFFSET;
-        let mut strings_len = table_len_hint(&event.content, false);
-        for tag in &event.tags {
+        let mut strings_len = table_len_hint(event.content, false);
+        for tag in event.tags {
+            let tag = tag.as_ref();
             tags_end += 2 + 4 * tag.len();
             for elem in tag {
+                let elem = elem.as_ref();
                 strings_len += table_len_hint(elem, true);
             }
         }
@@ -763,9 +790,9 @@ impl Builder {
         let mut bytes = Vec::with_capacity(len);
         bytes.resize(tags_end, 0);
         bytes[VERSION_OFFSET] = VERSION;
-        bytes[ID_OFFSET..ID_OFFSET + 32].copy_from_slice(&event.id);
-        bytes[PUBKEY_OFFSET..PUBKEY_OFFSET + 32].copy_from_slice(&event.pubkey);
-        bytes[SIG_OFFSET..SIG_OFFSET + 64].copy_from_slice(&event.sig);
+        bytes[ID_OFFSET..ID_OFFSET + 32].copy_from_slice(event.id);
+        bytes[PUBKEY_OFFSET..PUBKEY_OFFSET + 32].copy_from_slice(event.pubkey);
+        bytes[SIG_OFFSET..SIG_OFFSET + 64].copy_from_slice(event.sig);
         write_u64(&mut bytes, CREATED_AT_OFFSET, event.created_at);
         write_u32(&mut bytes, KIND_OFFSET, event.kind);
         write_u32(&mut bytes, CONTENT_LEN_OFFSET, content_len);
@@ -778,14 +805,16 @@ impl Builder {
             tags_end,
             cursor: TAGS_DATA_OFFSET,
         };
-        let content = builder.pack_text(&event.content, false)?;
+        let content = builder.pack_text(event.content, false)?;
         write_u32(&mut builder.bytes, CONTENT_OFFSET, content);
-        for tag in &event.tags {
+        for tag in event.tags {
+            let tag = tag.as_ref();
             let tag_len =
                 u16::try_from(tag.len()).map_err(|_| Error::ValueTooLarge("tag elements"))?;
             write_u16(&mut builder.bytes, builder.cursor, tag_len);
             builder.cursor += 2;
             for elem in tag {
+                let elem = elem.as_ref();
                 if elem.as_bytes().contains(&0) {
                     return Err(Error::NulInTagElement);
                 }
@@ -795,13 +824,20 @@ impl Builder {
             }
         }
 
-        debug_assert_eq!(builder.cursor, tags_end);
+        // A caller's AsRef may answer differently on the second pass. Bytes from such a build would
+        // break the invariants that TrustedNdbNote relies on, so this check stays in release builds.
+        assert_eq!(
+            builder.cursor, tags_end,
+            "tag lengths changed between passes"
+        );
         builder
             .bytes
             .resize(builder.bytes.len().next_multiple_of(8), 0);
         Ok(builder.bytes)
     }
 
+    // Without this, the builder instantiated for each tag type took up to 1.2x as long.
+    #[inline(always)]
     fn pack_text(&mut self, value: &str, pack_ids: bool) -> Result<u32, Error> {
         let bytes = value.as_bytes();
         if bytes.len() <= 2 {
@@ -892,6 +928,58 @@ mod tests {
                 event
             );
         }
+    }
+
+    #[test]
+    fn borrowed_tags_build_the_same_bytes() {
+        let event = Event::from_json(NAK_EVENT_JSON).unwrap();
+        let tags = event
+            .tags
+            .iter()
+            .map(|tag| tag.iter().map(String::as_str).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let slices = tags.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let borrowed = NdbNoteBuf::from_event_ref(&EventRef {
+            id: &event.id,
+            pubkey: &event.pubkey,
+            sig: &event.sig,
+            created_at: event.created_at,
+            kind: event.kind,
+            tags: &slices,
+            content: &event.content,
+        })
+        .unwrap();
+        assert_eq!(borrowed, NdbNoteBuf::from_event(&event).unwrap());
+        assert_eq!(borrowed, NdbNoteBuf::from_json(NAK_EVENT_JSON).unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "tag lengths changed")]
+    fn rejects_tags_whose_length_changes_between_passes() {
+        use std::cell::Cell;
+
+        /// A tag that reports no elements the first time and three after that.
+        struct Shifty(Cell<bool>);
+        impl AsRef<[&'static str]> for Shifty {
+            fn as_ref(&self) -> &[&'static str] {
+                if self.0.replace(true) {
+                    &["a", "b", "c"]
+                } else {
+                    &[]
+                }
+            }
+        }
+
+        let tags = [Shifty(Cell::new(false))];
+        let _ = NdbNoteBuf::from_event_ref(&EventRef {
+            id: &[0; 32],
+            pubkey: &[0; 32],
+            sig: &[0; 64],
+            created_at: 0,
+            kind: 1,
+            tags: &tags,
+            content: "content longer than twelve bytes",
+        });
     }
 
     #[test]
