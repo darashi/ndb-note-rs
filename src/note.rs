@@ -1,10 +1,9 @@
 use crate::error::Error;
 use crate::event::{Event, Id, Pubkey, Sig};
 use crate::util::{
-    bytes_ref, bytes_ref_unchecked, bytes_to_str, bytes_to_str_unchecked, hex_decode_into,
+    bytes_ref, bytes_ref_unchecked, bytes_to_str, bytes_to_str_unchecked, decode_lower_hex_id,
     push_hex, push_json_string, read_u16, read_u16_unchecked, read_u32, read_u32_unchecked,
-    read_u64, read_u64_unchecked, write_u16, write_u16_at_end, write_u32, write_u32_at_end,
-    write_u64,
+    read_u64, read_u64_unchecked, write_u16, write_u32, write_u64,
 };
 
 /// The supported `ndb_note` binary format version.
@@ -584,7 +583,7 @@ impl<'a> TagElement<'a> {
 /// Owned packed `ndb_note` bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NdbNoteBuf {
-    bytes: Vec<u8>,
+    bytes: Box<[u8]>,
 }
 
 impl NdbNoteBuf {
@@ -599,19 +598,17 @@ impl NdbNoteBuf {
 
     /// Encode an owned event as packed `ndb_note` bytes.
     pub fn from_event(event: &Event) -> Result<Self, Error> {
-        let mut builder = Builder::new();
-        builder.write_header(event)?;
-        builder.write_content(&event.content)?;
-        builder.write_tags(&event.tags)?;
         Ok(Self {
-            bytes: builder.finish(),
+            bytes: Builder::build(event)?.into_boxed_slice(),
         })
     }
 
     /// Validate and take ownership of existing packed `ndb_note` bytes.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
         NdbNote::from_bytes(&bytes)?;
-        Ok(Self { bytes })
+        Ok(Self {
+            bytes: bytes.into_boxed_slice(),
+        })
     }
 
     /// Borrow this buffer as an [`NdbNote`].
@@ -631,69 +628,85 @@ impl NdbNoteBuf {
 
     /// Consume the buffer and return packed bytes.
     pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
+        self.bytes.into_vec()
     }
 }
 
+/// Bytes `value` takes in the strings table, counting a 64-byte tag value as a packed ID.
+///
+/// A 64-byte value that is not lowercase hex takes 65 bytes instead and grows the buffer once.
+fn table_len_hint(value: &str, pack_ids: bool) -> usize {
+    match value.len() {
+        0..=2 => 0,
+        64 if pack_ids => 32,
+        len => len + 1,
+    }
+}
+
+/// Writes a note into one buffer sized before the first write.
 struct Builder {
     bytes: Vec<u8>,
-    strings: Vec<u8>,
+    tags_end: usize,
+    cursor: usize,
 }
 
 impl Builder {
-    fn new() -> Self {
-        Self {
-            bytes: vec![0; NOTE_HEADER_LEN],
-            strings: Vec::new(),
-        }
-    }
-
-    fn write_header(&mut self, event: &Event) -> Result<(), Error> {
-        self.bytes[VERSION_OFFSET] = VERSION;
-        self.bytes[ID_OFFSET..ID_OFFSET + 32].copy_from_slice(&event.id);
-        self.bytes[PUBKEY_OFFSET..PUBKEY_OFFSET + 32].copy_from_slice(&event.pubkey);
-        self.bytes[SIG_OFFSET..SIG_OFFSET + 64].copy_from_slice(&event.sig);
-        write_u64(&mut self.bytes, CREATED_AT_OFFSET, event.created_at);
-        write_u32(&mut self.bytes, KIND_OFFSET, event.kind);
+    fn build(event: &Event) -> Result<Vec<u8>, Error> {
         let content_len =
             u32::try_from(event.content.len()).map_err(|_| Error::ValueTooLarge("content"))?;
         let tag_count =
             u16::try_from(event.tags.len()).map_err(|_| Error::ValueTooLarge("tags"))?;
-        write_u32(&mut self.bytes, CONTENT_LEN_OFFSET, content_len);
-        write_u16(&mut self.bytes, TAGS_COUNT_OFFSET, tag_count);
-        Ok(())
-    }
 
-    fn write_content(&mut self, content: &str) -> Result<(), Error> {
-        let packed = self.pack_text(content, false)?;
-        write_u32(&mut self.bytes, CONTENT_OFFSET, packed);
-        Ok(())
-    }
+        let mut tags_end = TAGS_DATA_OFFSET;
+        let mut strings_len = table_len_hint(&event.content, false);
+        for tag in &event.tags {
+            tags_end += 2 + 4 * tag.len();
+            for elem in tag {
+                strings_len += table_len_hint(elem, true);
+            }
+        }
+        let len = (tags_end + strings_len).next_multiple_of(8);
 
-    fn write_tags(&mut self, tags: &[Vec<String>]) -> Result<(), Error> {
-        for tag in tags {
+        let mut bytes = Vec::with_capacity(len);
+        bytes.resize(tags_end, 0);
+        bytes[VERSION_OFFSET] = VERSION;
+        bytes[ID_OFFSET..ID_OFFSET + 32].copy_from_slice(&event.id);
+        bytes[PUBKEY_OFFSET..PUBKEY_OFFSET + 32].copy_from_slice(&event.pubkey);
+        bytes[SIG_OFFSET..SIG_OFFSET + 64].copy_from_slice(&event.sig);
+        write_u64(&mut bytes, CREATED_AT_OFFSET, event.created_at);
+        write_u32(&mut bytes, KIND_OFFSET, event.kind);
+        write_u32(&mut bytes, CONTENT_LEN_OFFSET, content_len);
+        write_u16(&mut bytes, TAGS_COUNT_OFFSET, tag_count);
+        let strings_offset = u32::try_from(tags_end).map_err(|_| Error::ValueTooLarge("tags"))?;
+        write_u32(&mut bytes, STRINGS_OFFSET, strings_offset);
+
+        let mut builder = Self {
+            bytes,
+            tags_end,
+            cursor: TAGS_DATA_OFFSET,
+        };
+        let content = builder.pack_text(&event.content, false)?;
+        write_u32(&mut builder.bytes, CONTENT_OFFSET, content);
+        for tag in &event.tags {
             let tag_len =
                 u16::try_from(tag.len()).map_err(|_| Error::ValueTooLarge("tag elements"))?;
-            write_u16_at_end(&mut self.bytes, tag_len);
+            write_u16(&mut builder.bytes, builder.cursor, tag_len);
+            builder.cursor += 2;
             for elem in tag {
                 if elem.as_bytes().contains(&0) {
                     return Err(Error::NulInTagElement);
                 }
-                let packed = self.pack_text(elem, true)?;
-                write_u32_at_end(&mut self.bytes, packed);
+                let packed = builder.pack_text(elem, true)?;
+                write_u32(&mut builder.bytes, builder.cursor, packed);
+                builder.cursor += 4;
             }
         }
-        Ok(())
-    }
 
-    fn finish(mut self) -> Vec<u8> {
-        let strings_offset =
-            u32::try_from(self.bytes.len()).expect("validated ndb_note bytes length");
-        write_u32(&mut self.bytes, STRINGS_OFFSET, strings_offset);
-        self.bytes.extend_from_slice(&self.strings);
-        let padding = (8 - (self.bytes.len() % 8)) % 8;
-        self.bytes.resize(self.bytes.len() + padding, 0);
-        self.bytes
+        debug_assert_eq!(builder.cursor, tags_end);
+        builder
+            .bytes
+            .resize(builder.bytes.len().next_multiple_of(8), 0);
+        Ok(builder.bytes)
     }
 
     fn pack_text(&mut self, value: &str, pack_ids: bool) -> Result<u32, Error> {
@@ -704,28 +717,22 @@ impl Builder {
             packed[3] = PACKED_STR;
             return Ok(u32::from_le_bytes(packed));
         }
-
-        if pack_ids && bytes.len() == 64 && !bytes.iter().any(u8::is_ascii_uppercase) {
-            let mut id = [0_u8; 32];
-            if hex_decode_into(value, &mut id).is_ok() {
-                let offset = self.push_string_table_bytes(&id)?;
-                return Ok(offset | ((PACKED_ID as u32) << 24));
-            }
+        let offset = self.table_offset()?;
+        if pack_ids && let Some(id) = decode_lower_hex_id(bytes) {
+            self.bytes.extend_from_slice(&id);
+            return Ok(offset | ((PACKED_ID as u32) << 24));
         }
-
-        let mut table_bytes = Vec::with_capacity(bytes.len() + 1);
-        table_bytes.extend_from_slice(bytes);
-        table_bytes.push(0);
-        self.push_string_table_bytes(&table_bytes)
+        self.bytes.extend_from_slice(bytes);
+        self.bytes.push(0);
+        Ok(offset)
     }
 
-    fn push_string_table_bytes(&mut self, bytes: &[u8]) -> Result<u32, Error> {
-        let offset = u32::try_from(self.strings.len())
+    fn table_offset(&self) -> Result<u32, Error> {
+        let offset = u32::try_from(self.bytes.len() - self.tags_end)
             .map_err(|_| Error::InvalidJsonShape("strings table exceeds u32"))?;
         if offset > OFFSET_MASK {
             return Err(Error::InvalidOffset(offset));
         }
-        self.strings.extend_from_slice(bytes);
         Ok(offset)
     }
 }

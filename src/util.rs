@@ -54,14 +54,6 @@ pub(crate) fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-pub(crate) fn write_u16_at_end(bytes: &mut Vec<u8>, value: u16) {
-    bytes.extend_from_slice(&value.to_le_bytes());
-}
-
-pub(crate) fn write_u32_at_end(bytes: &mut Vec<u8>, value: u32) {
-    bytes.extend_from_slice(&value.to_le_bytes());
-}
-
 pub(crate) fn hex_decode_into<const N: usize>(hex: &str, out: &mut [u8; N]) -> Result<(), Error> {
     if hex.len() != N * 2 {
         return Err(Error::InvalidHex);
@@ -73,6 +65,24 @@ pub(crate) fn hex_decode_into<const N: usize>(hex: &str, out: &mut [u8; N]) -> R
         out[index] = (high << 4) | low;
     }
     Ok(())
+}
+
+/// Decode 64 lowercase hex characters, the only form the builder packs as an ID.
+pub(crate) fn decode_lower_hex_id(hex: &[u8]) -> Option<[u8; 32]> {
+    let hex: &[u8; 64] = hex.try_into().ok()?;
+    let mut out = [0_u8; 32];
+    for (byte, &[high, low]) in out.iter_mut().zip(hex.as_chunks::<2>().0) {
+        *byte = (lower_hex_value(high)? << 4) | lower_hex_value(low)?;
+    }
+    Some(out)
+}
+
+fn lower_hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
 }
 
 fn hex_value(byte: u8) -> Result<u8, Error> {
