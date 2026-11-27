@@ -71,6 +71,14 @@ fn read(c: &mut Criterion) {
         group.bench_function(format!("to_json_string/{}", p.name), |b| {
             b.iter(|| p.buf.as_ndb_note().to_json_string().unwrap())
         });
+        let mut out = String::new();
+        group.bench_function(format!("write_json_reuse/{}", p.name), |b| {
+            b.iter(|| {
+                out.clear();
+                p.buf.as_ndb_note().write_json(&mut out).unwrap();
+                black_box(out.len())
+            })
+        });
         group.bench_function(format!("collect_trusted/{}", p.name), |b| {
             b.iter(|| {
                 let note = black_box(p.buf.as_trusted_ndb_note());

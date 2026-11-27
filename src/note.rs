@@ -5,6 +5,7 @@ use crate::util::{
     push_hex, push_json_string, read_u16, read_u16_unchecked, read_u32, read_u32_unchecked,
     read_u64, read_u64_unchecked, write_u16, write_u32, write_u64,
 };
+use core::fmt::Write;
 
 /// The supported `ndb_note` binary format version.
 pub const VERSION: u8 = 1;
@@ -157,14 +158,31 @@ impl<'a> NdbNote<'a> {
         // Hex doubles the fixed fields and IDs, and text grows by its quotes and commas, so twice
         // the packed length covers most notes. The 64 bytes cover the JSON keys of small notes.
         let mut out = String::with_capacity(self.bytes.len() * 2 + 64);
+        self.write_json(&mut out)?;
+        Ok(out)
+    }
+
+    /// Append the JSON object that [`Self::to_json_string`] returns to `out`.
+    ///
+    /// On error, `out` keeps only what it held before the call.
+    pub fn write_json(&self, out: &mut String) -> Result<(), Error> {
+        let start = out.len();
+        let result = self.push_json(out);
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
+    }
+
+    fn push_json(&self, out: &mut String) -> Result<(), Error> {
         out.push_str("{\"id\":\"");
-        push_hex(&mut out, self.id());
+        push_hex(out, self.id());
         out.push_str("\",\"pubkey\":\"");
-        push_hex(&mut out, self.pubkey());
+        push_hex(out, self.pubkey());
         out.push_str("\",\"created_at\":");
-        out.push_str(&self.created_at().to_string());
+        write!(out, "{}", self.created_at()).expect("writing to a String");
         out.push_str(",\"kind\":");
-        out.push_str(&self.kind().to_string());
+        write!(out, "{}", self.kind()).expect("writing to a String");
         out.push_str(",\"tags\":[");
 
         for (tag_index, tag) in self.tags().enumerate() {
@@ -174,21 +192,27 @@ impl<'a> NdbNote<'a> {
             }
             out.push('[');
             for (elem_index, elem) in tag.elements().enumerate() {
-                let elem = elem?;
                 if elem_index != 0 {
                     out.push(',');
                 }
-                push_json_string(&mut out, &elem.to_json_string()?);
+                match elem? {
+                    TagElement::Text(text) => push_json_string(out, text),
+                    TagElement::Id(id) => {
+                        out.push('"');
+                        push_hex(out, id);
+                        out.push('"');
+                    }
+                }
             }
             out.push(']');
         }
 
         out.push_str("],\"content\":");
-        push_json_string(&mut out, self.content()?);
+        push_json_string(out, self.content()?);
         out.push_str(",\"sig\":\"");
-        push_hex(&mut out, self.sig());
+        push_hex(out, self.sig());
         out.push_str("\"}");
-        Ok(out)
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -878,6 +902,22 @@ mod tests {
             note_buf.as_ndb_note().to_json_string().unwrap(),
             NDB_ORDER_EVENT_JSON
         );
+    }
+
+    #[test]
+    fn write_json_appends_and_restores_on_error() {
+        let note_buf = NdbNoteBuf::from_json(NAK_EVENT_JSON).unwrap();
+        let mut out = String::from("prefix");
+        note_buf.as_ndb_note().write_json(&mut out).unwrap();
+        assert_eq!(out, format!("prefix{NDB_ORDER_EVENT_JSON}"));
+
+        let mut bytes = note_buf.into_bytes();
+        let content = bytes.windows(5).position(|w| w == b"hello").unwrap();
+        bytes[content] = 0xff;
+        let invalid = NdbNote { bytes: &bytes };
+        let mut out = String::from("prefix");
+        assert_eq!(invalid.write_json(&mut out), Err(Error::InvalidUtf8));
+        assert_eq!(out, "prefix");
     }
 
     #[test]
