@@ -1,7 +1,9 @@
 use crate::error::Error;
 use crate::event::{Id, ParsedEvent, Pubkey, Sig};
 use crate::util::hex_decode_into;
-use std::borrow::Cow;
+use alloc::borrow::{Cow, ToOwned};
+use alloc::string::String;
+use alloc::vec::Vec;
 
 const MAX_SKIPPED_DEPTH: usize = 128;
 

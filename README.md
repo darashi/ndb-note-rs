@@ -11,6 +11,8 @@ The crate can:
 - iterate tags and tag elements
 - convert a note back to a compact JSON event string
 
+The crate is `no_std` and needs only `alloc`, including the JSON parser.
+
 It intentionally does not implement database access, event ID calculation, signing, or signature
 verification.
 
@@ -96,6 +98,7 @@ cargo fmt
 cargo check
 cargo test
 cargo clippy --all-targets -- -D warnings
+cargo build --target riscv32imac-unknown-none-elf
 ```
 
 ## Compatibility Notes

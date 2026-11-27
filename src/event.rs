@@ -1,5 +1,7 @@
 use crate::error::Error;
-use std::borrow::Cow;
+use alloc::borrow::Cow;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 mod json;
 

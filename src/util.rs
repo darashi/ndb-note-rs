@@ -1,4 +1,5 @@
 use crate::error::Error;
+use alloc::string::String;
 
 pub(crate) fn bytes_ref<const N: usize>(bytes: &[u8], offset: usize) -> &[u8; N] {
     bytes[offset..offset + N]
@@ -11,11 +12,11 @@ pub(crate) unsafe fn bytes_ref_unchecked<const N: usize>(bytes: &[u8], offset: u
 }
 
 pub(crate) fn bytes_to_str(bytes: &[u8]) -> Result<&str, Error> {
-    std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)
+    core::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)
 }
 
 pub(crate) unsafe fn bytes_to_str_unchecked(bytes: &[u8]) -> &str {
-    unsafe { std::str::from_utf8_unchecked(bytes) }
+    unsafe { core::str::from_utf8_unchecked(bytes) }
 }
 
 pub(crate) fn read_u16(bytes: &[u8], offset: usize) -> u16 {
@@ -23,7 +24,7 @@ pub(crate) fn read_u16(bytes: &[u8], offset: usize) -> u16 {
 }
 
 pub(crate) unsafe fn read_u16_unchecked(bytes: &[u8], offset: usize) -> u16 {
-    unsafe { u16::from_le(std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast())) }
+    unsafe { u16::from_le(core::ptr::read_unaligned(bytes.as_ptr().add(offset).cast())) }
 }
 
 pub(crate) fn read_u32(bytes: &[u8], offset: usize) -> u32 {
@@ -31,7 +32,7 @@ pub(crate) fn read_u32(bytes: &[u8], offset: usize) -> u32 {
 }
 
 pub(crate) unsafe fn read_u32_unchecked(bytes: &[u8], offset: usize) -> u32 {
-    unsafe { u32::from_le(std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast())) }
+    unsafe { u32::from_le(core::ptr::read_unaligned(bytes.as_ptr().add(offset).cast())) }
 }
 
 pub(crate) fn read_u64(bytes: &[u8], offset: usize) -> u64 {
@@ -39,7 +40,7 @@ pub(crate) fn read_u64(bytes: &[u8], offset: usize) -> u64 {
 }
 
 pub(crate) unsafe fn read_u64_unchecked(bytes: &[u8], offset: usize) -> u64 {
-    unsafe { u64::from_le(std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast())) }
+    unsafe { u64::from_le(core::ptr::read_unaligned(bytes.as_ptr().add(offset).cast())) }
 }
 
 pub(crate) fn write_u16(bytes: &mut [u8], offset: usize, value: u16) {

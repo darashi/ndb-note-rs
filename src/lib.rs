@@ -34,6 +34,10 @@
 //! # Ok::<(), ndb_note_rs::Error>(())
 //! ```
 
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
 mod error;
 mod event;
 mod note;

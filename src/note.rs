@@ -5,6 +5,10 @@ use crate::util::{
     push_hex, push_json_string, read_u16, read_u16_unchecked, read_u32, read_u32_unchecked,
     read_u64, read_u64_unchecked, write_u16, write_u32, write_u64,
 };
+use alloc::borrow::ToOwned;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::Write;
 
 /// The supported `ndb_note` binary format version.

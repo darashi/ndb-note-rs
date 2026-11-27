@@ -1,5 +1,6 @@
-use std::error::Error as StdError;
-use std::fmt;
+use alloc::string::String;
+use core::error::Error as StdError;
+use core::fmt;
 
 /// Errors returned while parsing JSON, validating bytes, or reading packed data.
 #[derive(Debug, Clone, PartialEq, Eq)]
