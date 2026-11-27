@@ -779,17 +779,33 @@ impl Builder {
         let tag_count =
             u16::try_from(event.tags.len()).map_err(|_| Error::ValueTooLarge("tags"))?;
 
+        // Check the format limits before allocating: borrowed tags can repeat one long string, so
+        // a small input can describe a note far larger than the format allows.
+        let too_large = || Error::ValueTooLarge("note");
         let mut tags_end = TAGS_DATA_OFFSET;
         let mut strings_len = table_len_hint(event.content, false);
         for tag in event.tags {
             let tag = tag.as_ref();
-            tags_end += 2 + 4 * tag.len();
+            let tag_len =
+                u16::try_from(tag.len()).map_err(|_| Error::ValueTooLarge("tag elements"))?;
+            tags_end = tags_end
+                .checked_add(2 + 4 * usize::from(tag_len))
+                .ok_or_else(too_large)?;
             for elem in tag {
-                let elem = elem.as_ref();
-                strings_len += table_len_hint(elem, true);
+                let hint = table_len_hint(elem.as_ref(), true);
+                if hint != 0 && strings_len > OFFSET_MASK as usize {
+                    return Err(Error::InvalidOffset(
+                        u32::try_from(strings_len).unwrap_or(u32::MAX),
+                    ));
+                }
+                strings_len = strings_len.checked_add(hint).ok_or_else(too_large)?;
             }
         }
-        let len = (tags_end + strings_len).next_multiple_of(8);
+        let strings_offset = u32::try_from(tags_end).map_err(|_| Error::ValueTooLarge("tags"))?;
+        let len = tags_end
+            .checked_add(strings_len)
+            .and_then(|len| len.checked_next_multiple_of(8))
+            .ok_or_else(too_large)?;
 
         let mut bytes = Vec::with_capacity(len);
         bytes.resize(tags_end, 0);
@@ -801,7 +817,6 @@ impl Builder {
         write_u32(&mut bytes, KIND_OFFSET, event.kind);
         write_u32(&mut bytes, CONTENT_LEN_OFFSET, content_len);
         write_u16(&mut bytes, TAGS_COUNT_OFFSET, tag_count);
-        let strings_offset = u32::try_from(tags_end).map_err(|_| Error::ValueTooLarge("tags"))?;
         write_u32(&mut bytes, STRINGS_OFFSET, strings_offset);
 
         let mut builder = Self {
@@ -984,6 +999,31 @@ mod tests {
             tags: &tags,
             content: "content longer than twelve bytes",
         });
+    }
+
+    #[test]
+    fn rejects_unrepresentable_notes_before_allocating() {
+        let event = |tags: &[Vec<&str>]| {
+            NdbNoteBuf::from_event_ref(&EventRef {
+                id: &[0; 32],
+                pubkey: &[0; 32],
+                sig: &[0; 64],
+                created_at: 0,
+                kind: 1,
+                tags,
+                content: "",
+            })
+        };
+        // Each element borrows the same 1 MiB string, so the input stays small while the note
+        // would need about 64 GiB.
+        let long = "x".repeat(1 << 20);
+        let tags = vec![vec![long.as_str(); 1 << 16]];
+        assert_eq!(event(&tags), Err(Error::ValueTooLarge("tag elements")));
+        let tags = vec![vec![long.as_str(); 1 << 15]];
+        assert_eq!(
+            event(&tags),
+            Err(Error::InvalidOffset(16 * ((1 << 20) + 1)))
+        );
     }
 
     #[test]
