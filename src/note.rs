@@ -161,7 +161,15 @@ impl<'a> NdbNote<'a> {
     pub fn to_json_string(&self) -> Result<String, Error> {
         // Hex doubles the fixed fields and IDs, and text grows by its quotes and commas, so twice
         // the packed length covers most notes. The 64 bytes cover the JSON keys of small notes.
-        let mut out = String::with_capacity(self.bytes.len() * 2 + 64);
+        // The slice may end with bytes the note does not use, so the length is capped by what the
+        // content and one 64-byte value per tag slot can occupy.
+        let strings_offset = self.strings_offset();
+        let slots = (strings_offset - TAGS_DATA_OFFSET) / 4;
+        let used = strings_offset
+            .saturating_add(self.content_len() as usize + 1)
+            .saturating_add(slots.saturating_mul(65))
+            .min(self.bytes.len());
+        let mut out = String::with_capacity(used.saturating_mul(2).saturating_add(64));
         self.write_json(&mut out)?;
         Ok(out)
     }
@@ -1050,6 +1058,19 @@ mod tests {
         let mut out = String::from("prefix");
         assert_eq!(invalid.write_json(&mut out), Err(Error::InvalidUtf8));
         assert_eq!(out, "prefix");
+    }
+
+    #[test]
+    fn json_capacity_ignores_unused_trailing_bytes() {
+        let note_buf = NdbNoteBuf::from_json(NAK_EVENT_JSON).unwrap();
+        let mut slot = note_buf.as_bytes().to_vec();
+        slot.resize(1 << 20, 0);
+        let json = NdbNote::from_bytes(&slot)
+            .unwrap()
+            .to_json_string()
+            .unwrap();
+        assert_eq!(json, NDB_ORDER_EVENT_JSON);
+        assert!(json.capacity() < 4096, "capacity {}", json.capacity());
     }
 
     #[test]
