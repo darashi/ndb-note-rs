@@ -66,7 +66,7 @@ impl Event {
 ///
 /// Use [`crate::NdbNoteBuf::from_event_ref`] to encode fields that live elsewhere without copying
 /// them into an [`Event`]. `T` is one tag, such as `Vec<String>`, `&[&str]`, or `[&str; 2]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct EventRef<'a, T> {
     pub id: &'a Id,
     pub pubkey: &'a Pubkey,
@@ -76,6 +76,15 @@ pub struct EventRef<'a, T> {
     pub tags: &'a [T],
     pub content: &'a str,
 }
+
+// The view holds `&[T]`, so copying it never needs `T: Clone` or `T: Copy`.
+impl<T> Clone for EventRef<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for EventRef<'_, T> {}
 
 /// An event parsed from JSON that borrows every string without escapes from the input.
 pub(crate) struct ParsedEvent<'a> {

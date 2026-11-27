@@ -958,6 +958,17 @@ mod tests {
     }
 
     #[test]
+    fn event_ref_copies_without_copy_tags() {
+        let event = Event::from_json(NAK_EVENT_JSON).unwrap();
+        let view = event.as_event_ref();
+        let copy = view;
+        assert_eq!(
+            NdbNoteBuf::from_event_ref(&view),
+            NdbNoteBuf::from_event_ref(&copy)
+        );
+    }
+
+    #[test]
     fn borrowed_tags_build_the_same_bytes() {
         let event = Event::from_json(NAK_EVENT_JSON).unwrap();
         let tags = event
