@@ -111,6 +111,25 @@ fn filter(c: &mut Criterion) {
                 assert!(hit);
             })
         });
+        group.bench_function(format!("letter_get/{}", p.name), |b| {
+            b.iter(|| {
+                let note = black_box(p.buf.as_ndb_note());
+                let hit = note.tags().any(|tag| {
+                    let tag = tag.unwrap();
+                    tag.letter() == Some(b'p') && tag.get(1) == Some(Ok(TagElement::Id(&target)))
+                });
+                assert!(hit);
+            })
+        });
+        group.bench_function(format!("trusted_letter_get/{}", p.name), |b| {
+            b.iter(|| {
+                let note = black_box(p.buf.as_trusted_ndb_note());
+                let hit = note.tags().any(|tag| {
+                    tag.letter() == Some(b'p') && tag.get(1) == Some(TagElement::Id(&target))
+                });
+                assert!(hit);
+            })
+        });
     }
     group.finish();
 }

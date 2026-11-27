@@ -207,6 +207,9 @@ impl<'a> NdbNote<'a> {
         read_u32(self.bytes, STRINGS_OFFSET) as usize
     }
 
+    // Without this, the extra callers in Tag::get and Tag::letter kept packed_str out of
+    // TagElements::next, and iterating elements took 1.3x as long.
+    #[inline(always)]
     fn packed_str(&self, offset: usize) -> Result<TagElement<'a>, Error> {
         let raw = read_u32(self.bytes, offset);
         let flag = (raw >> 24) as u8;
@@ -338,6 +341,9 @@ impl<'a> TrustedNdbNote<'a> {
         unsafe { read_u32_unchecked(self.bytes, STRINGS_OFFSET) as usize }
     }
 
+    // Without this, the extra callers in Tag::get and Tag::letter kept packed_str out of
+    // TagElements::next, and iterating elements took 1.3x as long.
+    #[inline(always)]
     fn packed_str(&self, offset: usize) -> TagElement<'a> {
         let raw = unsafe { read_u32_unchecked(self.bytes, offset) };
         let flag = (raw >> 24) as u8;
@@ -415,6 +421,29 @@ impl<'a> TrustedTag<'a> {
     /// Return true when this tag has no elements.
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// Return the element at `index` without validation.
+    pub fn get(&self, index: u16) -> Option<TagElement<'a>> {
+        (index < self.count).then(|| {
+            self.note
+                .packed_str(element_offset(self.data_offset, index))
+        })
+    }
+
+    /// Return the tag name when it is a single byte, such as `b'p'` or `b'e'`.
+    ///
+    /// This reads the packed name without building a [`TagElement`].
+    pub fn letter(&self) -> Option<u8> {
+        if self.count == 0 {
+            return None;
+        }
+        let raw = unsafe { read_u32_unchecked(self.note.bytes, self.data_offset) };
+        match raw.to_le_bytes() {
+            [byte, 0, _, PACKED_STR] if byte != 0 => Some(byte),
+            [_, _, _, 0] => single_byte(self.note.packed_str(self.data_offset)),
+            _ => None,
+        }
     }
 
     /// Iterate over tag elements in storage order without validation.
@@ -512,6 +541,29 @@ impl<'a> Tag<'a> {
         self.count == 0
     }
 
+    /// Return the element at `index`.
+    pub fn get(&self, index: u16) -> Option<Result<TagElement<'a>, Error>> {
+        (index < self.count).then(|| {
+            self.note
+                .packed_str(element_offset(self.data_offset, index))
+        })
+    }
+
+    /// Return the tag name when it is a single byte, such as `b'p'` or `b'e'`.
+    ///
+    /// This reads the packed name without building a [`TagElement`] or checking UTF-8 when the
+    /// name is stored inline, which is how [`NdbNoteBuf`] stores names of up to two bytes.
+    pub fn letter(&self) -> Option<u8> {
+        if self.count == 0 {
+            return None;
+        }
+        match read_u32(self.note.bytes, self.data_offset).to_le_bytes() {
+            [byte, 0, _, PACKED_STR] if byte != 0 => Some(byte),
+            [_, _, _, 0] => single_byte(self.note.packed_str(self.data_offset).ok()?),
+            _ => None,
+        }
+    }
+
     /// Iterate over tag elements in storage order.
     pub fn elements(&self) -> TagElements<'a> {
         TagElements {
@@ -541,6 +593,21 @@ impl<'a> Iterator for TagElements<'a> {
         self.next_offset += 4;
         self.remaining -= 1;
         Some(self.note.packed_str(offset))
+    }
+}
+
+fn element_offset(data_offset: usize, index: u16) -> usize {
+    data_offset + 4 * usize::from(index)
+}
+
+/// The byte of a one-byte text element. Other writers may store short names in the strings table.
+fn single_byte(elem: TagElement<'_>) -> Option<u8> {
+    match elem {
+        TagElement::Text(text) => match text.as_bytes() {
+            &[byte] => Some(byte),
+            _ => None,
+        },
+        TagElement::Id(_) => None,
     }
 }
 
@@ -1063,6 +1130,60 @@ mod tests {
 
         assert_eq!(elems[0], TagElement::Text("p"));
         assert!(matches!(elems[1], TagElement::Id(_)));
+    }
+
+    #[test]
+    fn letter_reads_single_byte_names() {
+        let id = "ab".repeat(32);
+        let mut event = Event::from_json(NAK_EVENT_JSON).unwrap();
+        event.tags = [
+            vec!["p", "x"],
+            vec!["ab"],
+            vec![""],
+            vec![&id],
+            vec!["pxx"],
+            vec![],
+        ]
+        .iter()
+        .map(|tag| tag.iter().map(|e| (*e).to_owned()).collect())
+        .collect();
+        let mut bytes = NdbNoteBuf::from_event(&event).unwrap().into_bytes();
+        let expected = [Some(b'p'), None, None, None, None, None];
+        let note = NdbNote::from_bytes(&bytes).unwrap();
+        let letters = note.tags().map(|t| t.unwrap().letter()).collect::<Vec<_>>();
+        assert_eq!(letters, expected);
+        let letters = note
+            .as_trusted()
+            .tags()
+            .map(|t| t.letter())
+            .collect::<Vec<_>>();
+        assert_eq!(letters, expected);
+
+        // Another writer may put a one-byte name in the strings table: "pxx\0" becomes "p\0x\0".
+        let at = bytes.windows(4).position(|w| w == b"pxx\0").unwrap();
+        bytes[at + 1] = 0;
+        let note = NdbNote::from_bytes(&bytes).unwrap();
+        let tag = note.tags().nth(4).unwrap().unwrap();
+        assert_eq!(tag.elements().next(), Some(Ok(TagElement::Text("p"))));
+        assert_eq!(tag.letter(), Some(b'p'));
+        assert_eq!(
+            note.as_trusted().tags().nth(4).unwrap().letter(),
+            Some(b'p')
+        );
+    }
+
+    #[test]
+    fn get_matches_elements() {
+        let note_buf = NdbNoteBuf::from_json(NAK_EVENT_JSON).unwrap();
+        let note = note_buf.as_ndb_note();
+        for (tag, trusted) in note.tags().zip(note.as_trusted().tags()) {
+            let tag = tag.unwrap();
+            for index in 0..=tag.len() {
+                let expected = tag.elements().nth(index.into());
+                assert_eq!(tag.get(index), expected);
+                assert_eq!(trusted.get(index), expected.map(Result::unwrap));
+            }
+        }
     }
 
     #[test]
