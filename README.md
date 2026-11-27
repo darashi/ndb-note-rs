@@ -98,6 +98,7 @@ cargo fmt
 cargo check
 cargo test
 cargo clippy --all-targets -- -D warnings
+rustup target add riscv32imac-unknown-none-elf
 cargo build --target riscv32imac-unknown-none-elf
 ```
 
