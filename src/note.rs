@@ -154,7 +154,9 @@ impl<'a> NdbNote<'a> {
     /// The field order matches `nostrdb`'s `ndb_note_json`: `id`, `pubkey`, `created_at`, `kind`,
     /// `tags`, `content`, `sig`.
     pub fn to_json_string(&self) -> Result<String, Error> {
-        let mut out = String::new();
+        // Hex doubles the fixed fields and IDs, and text grows by its quotes and commas, so twice
+        // the packed length covers most notes. The 64 bytes cover the JSON keys of small notes.
+        let mut out = String::with_capacity(self.bytes.len() * 2 + 64);
         out.push_str("{\"id\":\"");
         push_hex(&mut out, self.id());
         out.push_str("\",\"pubkey\":\"");
