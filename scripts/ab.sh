@@ -5,22 +5,35 @@
 #
 # Each ref is built in its own worktree under target/ab/. Each round runs A then B, and the next
 # round runs B then A, so drift favors neither side. Only benches present on both sides compare.
-# Set AB_CPU to choose the core (default 3).
+# Set AB_CPU to choose the core. The default is core 3 when this process may use it, otherwise the
+# first core it may use.
 set -euo pipefail
 
 ref_a=$1
 ref_b=$2
 filter=${3:-}
 rounds=${4:-5}
-cpu=${AB_CPU:-3}
+allowed=$(awk '/^Cpus_allowed_list:/ { print $2 }' /proc/self/status)
+if [ -z "${AB_CPU:-}" ] && taskset -c 3 true 2>/dev/null; then
+    cpu=3
+else
+    cpu=${AB_CPU:-${allowed%%[-,]*}}
+fi
+if ! taskset -c "$cpu" true 2>/dev/null; then
+    echo "cannot pin to CPU $cpu; this process may use CPUs $allowed" >&2
+    exit 1
+fi
 root=$(git rev-parse --show-toplevel)
 work=$root/target/ab
 mkdir -p "$work"
 
+# Print the path of a copy of the bench binary for one ref. The copy is per commit, because a
+# shared CARGO_TARGET_DIR makes cargo report the same executable path for every worktree.
 build() {
-    local sha dir
+    local sha dir exe log
     sha=$(git -C "$root" rev-parse --short "$1")
     dir=$work/$sha
+    log=$work/$sha.build.log
     if [ ! -d "$dir" ]; then
         if [ "$sha" = "$(git -C "$root" rev-parse --short HEAD)" ] && [ -n "$(git -C "$root" status --porcelain)" ]; then
             echo "HEAD has uncommitted changes; commit them before comparing" >&2
@@ -28,9 +41,15 @@ build() {
         fi
         git -C "$root" worktree add --detach --quiet "$dir" "$sha"
     fi
-    (cd "$dir" && cargo bench --offline --bench note --no-run --message-format=json 2>/dev/null) |
+    if ! exe=$(cd "$dir" && cargo bench --locked --bench note --no-run --message-format=json 2>"$log" |
         jq -r 'select(.reason == "compiler-artifact" and .target.name == "note" and .executable != null) | .executable' |
-        tail -1
+        tail -1) || [ -z "$exe" ]; then
+        echo "building $1 ($sha) failed:" >&2
+        cat "$log" >&2
+        exit 1
+    fi
+    cp "$exe" "$work/$sha.bin"
+    echo "$work/$sha.bin"
 }
 
 bin_a=$(build "$ref_a")
