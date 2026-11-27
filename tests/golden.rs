@@ -1,6 +1,7 @@
 //! The builder output for each fixture must stay byte-identical.
 //!
 //! Regenerate with `UPDATE_GOLDEN=1 cargo test --test golden` only for a deliberate format change.
+//! Any other value, including `0` or an empty string, compares without writing.
 
 use ndb_note_rs::NdbNoteBuf;
 use std::path::PathBuf;
@@ -18,7 +19,7 @@ fn builder_output_matches_golden_bytes() {
         assert_eq!(from_json, from_event, "{}", fx.name);
 
         let path = dir.join(format!("{}.bin", fx.name));
-        if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        if std::env::var_os("UPDATE_GOLDEN").is_some_and(|value| value == "1") {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(&path, from_json.as_bytes()).unwrap();
         }
