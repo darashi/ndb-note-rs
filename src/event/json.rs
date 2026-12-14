@@ -160,6 +160,16 @@ impl<'a> EventParser<'a> {
             self.skip_value(0)?;
             return Ok(None);
         }
+        // Valid hex contains no escapes or delimiters. Decode it in one pass when
+        // the closing quote is at the expected byte offset.
+        let start = self.pos + 1;
+        let end = start + N * 2;
+        if self.bytes.get(end) == Some(&b'"')
+            && let Ok(bytes) = decode_hex(&self.input[start..end])
+        {
+            self.pos = end + 1;
+            return Ok(Some(bytes));
+        }
         let value = self.parse_string()?;
         decode_hex(&value).map(Some)
     }

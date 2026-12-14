@@ -1266,6 +1266,23 @@ mod tests {
     }
 
     #[test]
+    fn accepts_escaped_hex_and_rejects_invalid_json_at_the_expected_width() {
+        let escaped = NAK_EVENT_JSON
+            .replace("245183", r"\u003245183")
+            .replace("fce531", r"F\u0063e531");
+        assert_eq!(
+            NdbNoteBuf::from_json(&escaped).unwrap(),
+            NdbNoteBuf::from_json(NAK_EVENT_JSON).unwrap()
+        );
+
+        let invalid = NAK_EVENT_JSON.replace("245183", r"2451\x");
+        assert!(matches!(
+            NdbNoteBuf::from_json(&invalid),
+            Err(Error::Json(_))
+        ));
+    }
+
+    #[test]
     fn rejects_invalid_hex() {
         let json = r#"{"kind":1,"id":"not-hex","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1700000000,"tags":[["p","79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"],["word","words","w"]],"content":"hello world","sig":"fce531b4caac9434508b18cb286cbfc7c6aa83b535d2f4b346008652bc178672e7c8d87f7a037072bf67ffad5f75cffaa565fdf2dbd81d9cc3c863fe7688c8e1"}"#;
 
