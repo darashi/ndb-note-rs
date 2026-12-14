@@ -678,7 +678,7 @@ impl<'a> TagElement<'a> {
             Self::Text(str) => Ok((*str).to_owned()),
             Self::Id(id) => {
                 let mut out = String::with_capacity(64);
-                push_hex(&mut out, *id);
+                push_hex(&mut out, id);
                 Ok(out)
             }
         }

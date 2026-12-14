@@ -95,35 +95,67 @@ fn hex_value(byte: u8) -> Result<u8, Error> {
     }
 }
 
-pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+pub(crate) fn push_hex<const N: usize>(out: &mut String, bytes: &[u8; N]) {
+    const PAIRS: [[u8; 2]; 256] = {
+        let mut pairs = [[0; 2]; 256];
+        let mut i = 0;
+        while i < pairs.len() {
+            pairs[i] = [HEX_DIGITS[i >> 4], HEX_DIGITS[i & 0xf]];
+            i += 1;
+        }
+        pairs
+    };
+    let encoded = bytes.map(|byte| PAIRS[byte as usize]);
+    out.push_str(core::str::from_utf8(encoded.as_flattened()).expect("ASCII hex"));
 }
 
 pub(crate) fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch <= '\u{1f}' => {
-                out.push_str("\\u");
-                let code = ch as u32;
-                out.push(char::from_digit((code >> 12) & 0xf, 16).expect("hex digit"));
-                out.push(char::from_digit((code >> 8) & 0xf, 16).expect("hex digit"));
-                out.push(char::from_digit((code >> 4) & 0xf, 16).expect("hex digit"));
-                out.push(char::from_digit(code & 0xf, 16).expect("hex digit"));
+    let mut start = 0;
+    for (index, byte) in value.bytes().enumerate() {
+        if !matches!(byte, 0..=0x1f | b'"' | b'\\') {
+            continue;
+        }
+        // Only ASCII bytes need escaping, so both ends of the slice are UTF-8 boundaries.
+        out.push_str(&value[start..index]);
+        match byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\x08' => out.push_str("\\b"),
+            b'\x0c' => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                out.push_str("\\u00");
+                push_hex(out, &[byte]);
             }
-            ch => out.push(ch),
+        }
+        start = index + 1;
+    }
+    out.push_str(&value[start..]);
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_lowercase_hex_for_every_byte() {
+        for byte in 0..=u8::MAX {
+            let mut out = String::new();
+            push_hex(&mut out, &[byte]);
+            assert_eq!(out, format!("{byte:02x}"));
         }
     }
-    out.push('"');
+
+    #[test]
+    fn escapes_json_between_utf8_runs() {
+        let mut out = String::new();
+        push_json_string(&mut out, "\0é\"\\\x08\x0c\n\r\t雪\x1f😀/");
+        assert_eq!(out, r#""\u0000é\"\\\b\f\n\r\t雪\u001f😀/""#);
+    }
 }
