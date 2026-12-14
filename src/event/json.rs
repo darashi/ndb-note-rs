@@ -1,6 +1,6 @@
 use crate::error::Error;
 use crate::event::{Id, ParsedEvent, Pubkey, Sig};
-use crate::util::hex_decode_into;
+use crate::util::{decode_hex, hex_digit};
 use alloc::borrow::{Cow, ToOwned};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -161,9 +161,7 @@ impl<'a> EventParser<'a> {
             return Ok(None);
         }
         let value = self.parse_string()?;
-        let mut out = [0_u8; N];
-        hex_decode_into(&value, &mut out)?;
-        Ok(Some(out))
+        decode_hex(&value).map(Some)
     }
 
     fn parse_string_value(&mut self) -> Result<Option<Cow<'a, str>>, Error> {
@@ -498,15 +496,6 @@ impl<'a> EventParser<'a> {
 
 fn json_error(msg: &'static str) -> Error {
     Error::Json(msg.to_owned())
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn is_high_surrogate(code: u16) -> bool {

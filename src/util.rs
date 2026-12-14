@@ -55,47 +55,54 @@ pub(crate) fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-pub(crate) fn hex_decode_into<const N: usize>(hex: &str, out: &mut [u8; N]) -> Result<(), Error> {
-    if hex.len() != N * 2 {
-        return Err(Error::InvalidHex);
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+const HEX_VALUES: [u8; 256] = hex_values(true);
+const LOWER_HEX_VALUES: [u8; 256] = hex_values(false);
+
+const fn hex_values(allow_uppercase: bool) -> [u8; 256] {
+    let mut values = [u8::MAX; 256];
+    let mut i = 0;
+    while i < HEX_DIGITS.len() {
+        let digit = HEX_DIGITS[i];
+        values[digit as usize] = i as u8;
+        if allow_uppercase {
+            values[digit.to_ascii_uppercase() as usize] = i as u8;
+        }
+        i += 1;
     }
-    let bytes = hex.as_bytes();
-    for index in 0..N {
-        let high = hex_value(bytes[index * 2])?;
-        let low = hex_value(bytes[index * 2 + 1])?;
-        out[index] = (high << 4) | low;
-    }
-    Ok(())
+    values
+}
+
+pub(crate) fn hex_digit(byte: u8) -> Option<u8> {
+    let digit = HEX_VALUES[byte as usize];
+    (digit != u8::MAX).then_some(digit)
+}
+
+pub(crate) fn decode_hex<const N: usize>(hex: &str) -> Result<[u8; N], Error> {
+    decode_hex_with(hex.as_bytes(), &HEX_VALUES).ok_or(Error::InvalidHex)
 }
 
 /// Decode 64 lowercase hex characters, the only form the builder packs as an ID.
 pub(crate) fn decode_lower_hex_id(hex: &[u8]) -> Option<[u8; 32]> {
-    let hex: &[u8; 64] = hex.try_into().ok()?;
-    let mut out = [0_u8; 32];
+    decode_hex_with(hex, &LOWER_HEX_VALUES)
+}
+
+#[inline]
+fn decode_hex_with<const N: usize>(hex: &[u8], values: &[u8; 256]) -> Option<[u8; N]> {
+    if hex.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0; N];
+    // Invalid digits set the high bits. Check once, before returning the decoded bytes.
+    let mut seen = 0;
     for (byte, &[high, low]) in out.iter_mut().zip(hex.as_chunks::<2>().0) {
-        *byte = (lower_hex_value(high)? << 4) | lower_hex_value(low)?;
+        let high = values[high as usize];
+        let low = values[low as usize];
+        seen |= high | low;
+        *byte = (high << 4) | low;
     }
-    Some(out)
+    (seen < 16).then_some(out)
 }
-
-fn lower_hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn hex_value(byte: u8) -> Result<u8, Error> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(Error::InvalidHex),
-    }
-}
-
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn push_hex<const N: usize>(out: &mut String, bytes: &[u8; N]) {
     const PAIRS: [[u8; 2]; 256] = {
@@ -142,6 +149,20 @@ pub(crate) fn push_json_string(out: &mut String, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_both_digits_before_packing_hex() {
+        assert_eq!(decode_hex("aB09Ff"), Ok([0xab, 0x09, 0xff]));
+        for index in 0..64 {
+            let mut hex = [b'0'; 64];
+            hex[index] = b'G';
+            let text = core::str::from_utf8(&hex).unwrap();
+            assert_eq!(decode_hex::<32>(text), Err(Error::InvalidHex));
+            assert_eq!(decode_lower_hex_id(&hex), None);
+            hex[index] = b'A';
+            assert_eq!(decode_lower_hex_id(&hex), None);
+        }
+    }
 
     #[test]
     fn writes_lowercase_hex_for_every_byte() {

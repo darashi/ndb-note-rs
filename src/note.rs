@@ -832,7 +832,7 @@ impl Builder {
             tags_end,
             cursor: TAGS_DATA_OFFSET,
         };
-        let content = builder.pack_text(event.content, false)?;
+        let content = builder.pack_text(event.content)?;
         write_u32(&mut builder.bytes, CONTENT_OFFSET, content);
         for tag in event.tags {
             let tag = tag.as_ref();
@@ -841,11 +841,7 @@ impl Builder {
             write_u16(&mut builder.bytes, builder.cursor, tag_len);
             builder.cursor += 2;
             for elem in tag {
-                let elem = elem.as_ref();
-                if elem.as_bytes().contains(&0) {
-                    return Err(Error::NulInTagElement);
-                }
-                let packed = builder.pack_text(elem, true)?;
+                let packed = builder.pack_tag_element(elem.as_ref())?;
                 write_u32(&mut builder.bytes, builder.cursor, packed);
                 builder.cursor += 4;
             }
@@ -863,9 +859,23 @@ impl Builder {
         Ok(builder.bytes)
     }
 
+    #[inline(always)]
+    fn pack_tag_element(&mut self, value: &str) -> Result<u32, Error> {
+        // A valid hex ID cannot contain NUL, so only scan text for it.
+        if let Some(id) = decode_lower_hex_id(value.as_bytes()) {
+            let offset = self.table_offset()?;
+            self.bytes.extend_from_slice(&id);
+            return Ok(offset | ((PACKED_ID as u32) << 24));
+        }
+        if value.as_bytes().contains(&0) {
+            return Err(Error::NulInTagElement);
+        }
+        self.pack_text(value)
+    }
+
     // Without this, the builder instantiated for each tag type took up to 1.2x as long.
     #[inline(always)]
-    fn pack_text(&mut self, value: &str, pack_ids: bool) -> Result<u32, Error> {
+    fn pack_text(&mut self, value: &str) -> Result<u32, Error> {
         let bytes = value.as_bytes();
         if bytes.len() <= 2 {
             let mut packed = [0_u8; 4];
@@ -874,10 +884,6 @@ impl Builder {
             return Ok(u32::from_le_bytes(packed));
         }
         let offset = self.table_offset()?;
-        if pack_ids && let Some(id) = decode_lower_hex_id(bytes) {
-            self.bytes.extend_from_slice(&id);
-            return Ok(offset | ((PACKED_ID as u32) << 24));
-        }
         self.bytes.extend_from_slice(bytes);
         self.bytes.push(0);
         Ok(offset)
@@ -1110,7 +1116,12 @@ mod tests {
 
     #[test]
     fn rejects_nul_in_tag_elements() {
-        for (value, escaped) in [("\0x", r"\u0000x"), ("a\0b", r"a\u0000b")] {
+        let id_prefix = "0".repeat(63);
+        for (value, escaped) in [
+            ("\0x", r"\u0000x"),
+            ("a\0b", r"a\u0000b"),
+            (&format!("{id_prefix}\0"), &format!(r"{id_prefix}\u0000")),
+        ] {
             let mut event = Event::from_json(NAK_EVENT_JSON).unwrap();
             event.tags[1][1] = value.to_owned();
             assert_eq!(NdbNoteBuf::from_event(&event), Err(Error::NulInTagElement));
