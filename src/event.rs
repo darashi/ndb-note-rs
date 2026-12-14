@@ -54,8 +54,8 @@ impl Event {
             kind: event.kind,
             tags: event
                 .tags
-                .into_iter()
-                .map(|tag| tag.into_iter().map(Cow::into_owned).collect())
+                .iter()
+                .map(|tag| tag.iter().map(|elem| elem.as_ref().to_owned()).collect())
                 .collect(),
             content: event.content.into_owned(),
         })
@@ -93,7 +93,7 @@ pub(crate) struct ParsedEvent<'a> {
     pub(crate) sig: Sig,
     pub(crate) created_at: u64,
     pub(crate) kind: u32,
-    pub(crate) tags: Vec<Vec<Cow<'a, str>>>,
+    pub(crate) tags: ParsedTags<'a>,
     pub(crate) content: Cow<'a, str>,
 }
 
@@ -101,16 +101,22 @@ impl<'a> ParsedEvent<'a> {
     pub(crate) fn from_json(json: &'a str) -> Result<Self, Error> {
         json::parse(json)
     }
+}
 
-    pub(crate) fn as_event_ref(&self) -> EventRef<'_, Vec<Cow<'a, str>>> {
-        EventRef {
-            id: &self.id,
-            pubkey: &self.pubkey,
-            sig: &self.sig,
-            created_at: self.created_at,
-            kind: self.kind,
-            tags: &self.tags,
-            content: &self.content,
-        }
+/// All tags share one element buffer. Repeated end offsets represent empty tags.
+#[derive(Default)]
+pub(crate) struct ParsedTags<'a> {
+    elements: Vec<Cow<'a, str>>,
+    ends: Vec<usize>,
+}
+
+impl<'a> ParsedTags<'a> {
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = &[Cow<'a, str>]> + Clone {
+        let mut start = 0;
+        self.ends.iter().map(move |&end| {
+            let tag = &self.elements[start..end];
+            start = end;
+            tag
+        })
     }
 }

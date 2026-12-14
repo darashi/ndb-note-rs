@@ -1,9 +1,8 @@
 use crate::error::Error;
-use crate::event::{Id, ParsedEvent, Pubkey, Sig};
+use crate::event::{Id, ParsedEvent, ParsedTags, Pubkey, Sig};
 use crate::util::{decode_hex, hex_digit};
 use alloc::borrow::{Cow, ToOwned};
 use alloc::string::String;
-use alloc::vec::Vec;
 
 const MAX_SKIPPED_DEPTH: usize = 128;
 
@@ -18,7 +17,7 @@ struct EventFields<'a> {
     sig: Option<Sig>,
     created_at: Option<u64>,
     kind: Option<u32>,
-    tags: Option<Vec<Vec<Cow<'a, str>>>>,
+    tags: Option<ParsedTags<'a>>,
     content: Option<Cow<'a, str>>,
 }
 
@@ -108,12 +107,12 @@ impl<'a> EventParser<'a> {
         })
     }
 
-    fn parse_tags(&mut self) -> Result<Vec<Vec<Cow<'a, str>>>, Error> {
+    fn parse_tags(&mut self) -> Result<ParsedTags<'a>, Error> {
         if !self.consume_byte(b'[') {
             return Err(Error::InvalidJsonShape("tags must be an array"));
         }
 
-        let mut tags = Vec::new();
+        let mut tags = ParsedTags::default();
         self.skip_ws();
         if self.consume_byte(b']') {
             return Ok(tags);
@@ -125,7 +124,6 @@ impl<'a> EventParser<'a> {
                 return Err(Error::InvalidJsonShape("each tag must be an array"));
             }
 
-            let mut elems = Vec::new();
             self.skip_ws();
             if !self.consume_byte(b']') {
                 loop {
@@ -133,7 +131,7 @@ impl<'a> EventParser<'a> {
                     if self.peek_byte() != Some(b'"') {
                         return Err(Error::InvalidJsonShape("tag elements must be strings"));
                     }
-                    elems.push(self.parse_string()?);
+                    tags.elements.push(self.parse_string()?);
                     self.skip_ws();
                     if self.consume_byte(b',') {
                         continue;
@@ -142,7 +140,7 @@ impl<'a> EventParser<'a> {
                     break;
                 }
             }
-            tags.push(elems);
+            tags.ends.push(tags.elements.len());
 
             self.skip_ws();
             if self.consume_byte(b',') {

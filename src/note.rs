@@ -698,7 +698,15 @@ impl NdbNoteBuf {
     /// Skipped field values may contain up to 128 nested arrays and objects.
     pub fn from_json(json: &str) -> Result<Self, Error> {
         let event = ParsedEvent::from_json(json)?;
-        Self::from_event_ref(&event.as_event_ref())
+        Builder::build(
+            &event.id,
+            &event.pubkey,
+            &event.sig,
+            event.created_at,
+            event.kind,
+            event.tags.iter(),
+            &event.content,
+        )
     }
 
     /// Encode an owned event as packed `ndb_note` bytes.
@@ -728,9 +736,15 @@ impl NdbNoteBuf {
     pub fn from_event_ref<T: AsRef<[S]>, S: AsRef<str>>(
         event: &EventRef<'_, T>,
     ) -> Result<Self, Error> {
-        Ok(Self {
-            bytes: Builder::build(event)?.into_boxed_slice(),
-        })
+        Builder::build(
+            event.id,
+            event.pubkey,
+            event.sig,
+            event.created_at,
+            event.kind,
+            event.tags.iter().map(AsRef::as_ref),
+            event.content,
+        )
     }
 
     /// Validate and take ownership of existing packed `ndb_note` bytes.
@@ -781,19 +795,25 @@ struct Builder {
 }
 
 impl Builder {
-    fn build<T: AsRef<[S]>, S: AsRef<str>>(event: &EventRef<'_, T>) -> Result<Vec<u8>, Error> {
+    fn build<'a, S: AsRef<str> + 'a>(
+        id: &Id,
+        pubkey: &Pubkey,
+        sig: &Sig,
+        created_at: u64,
+        kind: u32,
+        tags: impl ExactSizeIterator<Item = &'a [S]> + Clone,
+        content: &str,
+    ) -> Result<NdbNoteBuf, Error> {
         let content_len =
-            u32::try_from(event.content.len()).map_err(|_| Error::ValueTooLarge("content"))?;
-        let tag_count =
-            u16::try_from(event.tags.len()).map_err(|_| Error::ValueTooLarge("tags"))?;
+            u32::try_from(content.len()).map_err(|_| Error::ValueTooLarge("content"))?;
+        let tag_count = u16::try_from(tags.len()).map_err(|_| Error::ValueTooLarge("tags"))?;
 
         // Check the format limits before allocating: borrowed tags can repeat one long string, so
         // a small input can describe a note far larger than the format allows.
         let too_large = || Error::ValueTooLarge("note");
         let mut tags_end = TAGS_DATA_OFFSET;
-        let mut strings_len = table_len_hint(event.content, false);
-        for tag in event.tags {
-            let tag = tag.as_ref();
+        let mut strings_len = table_len_hint(content, false);
+        for tag in tags.clone() {
             let tag_len =
                 u16::try_from(tag.len()).map_err(|_| Error::ValueTooLarge("tag elements"))?;
             tags_end = tags_end
@@ -818,11 +838,11 @@ impl Builder {
         let mut bytes = Vec::with_capacity(len);
         bytes.resize(tags_end, 0);
         bytes[VERSION_OFFSET] = VERSION;
-        bytes[ID_OFFSET..ID_OFFSET + 32].copy_from_slice(event.id);
-        bytes[PUBKEY_OFFSET..PUBKEY_OFFSET + 32].copy_from_slice(event.pubkey);
-        bytes[SIG_OFFSET..SIG_OFFSET + 64].copy_from_slice(event.sig);
-        write_u64(&mut bytes, CREATED_AT_OFFSET, event.created_at);
-        write_u32(&mut bytes, KIND_OFFSET, event.kind);
+        bytes[ID_OFFSET..ID_OFFSET + 32].copy_from_slice(id);
+        bytes[PUBKEY_OFFSET..PUBKEY_OFFSET + 32].copy_from_slice(pubkey);
+        bytes[SIG_OFFSET..SIG_OFFSET + 64].copy_from_slice(sig);
+        write_u64(&mut bytes, CREATED_AT_OFFSET, created_at);
+        write_u32(&mut bytes, KIND_OFFSET, kind);
         write_u32(&mut bytes, CONTENT_LEN_OFFSET, content_len);
         write_u16(&mut bytes, TAGS_COUNT_OFFSET, tag_count);
         write_u32(&mut bytes, STRINGS_OFFSET, strings_offset);
@@ -832,10 +852,9 @@ impl Builder {
             tags_end,
             cursor: TAGS_DATA_OFFSET,
         };
-        let content = builder.pack_text(event.content)?;
+        let content = builder.pack_text(content)?;
         write_u32(&mut builder.bytes, CONTENT_OFFSET, content);
-        for tag in event.tags {
-            let tag = tag.as_ref();
+        for tag in tags {
             let tag_len =
                 u16::try_from(tag.len()).map_err(|_| Error::ValueTooLarge("tag elements"))?;
             write_u16(&mut builder.bytes, builder.cursor, tag_len);
@@ -856,7 +875,9 @@ impl Builder {
         builder
             .bytes
             .resize(builder.bytes.len().next_multiple_of(8), 0);
-        Ok(builder.bytes)
+        Ok(NdbNoteBuf {
+            bytes: builder.bytes.into_boxed_slice(),
+        })
     }
 
     #[inline(always)]
@@ -1167,6 +1188,22 @@ mod tests {
         assert_eq!(note.tags().count(), 0);
         assert_eq!(note.strings_offset(), note.as_bytes().len());
         assert_eq!(note.as_bytes().len() % 8, 0);
+    }
+
+    #[test]
+    fn preserves_empty_tags_and_elements_around_escaped_text() {
+        let mut event = Event::from_json(NAK_EVENT_JSON).unwrap();
+        event.tags = vec![
+            vec![],
+            vec!["t".into(), "雪\n".into(), "tag".into()],
+            vec![],
+            vec![],
+            vec![String::new()],
+            vec![],
+        ];
+        let buf = NdbNoteBuf::from_event(&event).unwrap();
+        let json = buf.as_ndb_note().to_json_string().unwrap();
+        assert_eq!(NdbNoteBuf::from_json(&json).unwrap(), buf);
     }
 
     #[test]
